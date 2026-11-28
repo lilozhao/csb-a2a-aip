@@ -132,3 +132,6 @@ config/agents.local.json.bak-*
 
 # 本地临时目录（OpenClaw 工具用）
 .openclaw/
+
+# 2026-11-09 明德：A2A_TASKS_TOKEN 落盘处（0600），绝不入库
+tokens/
