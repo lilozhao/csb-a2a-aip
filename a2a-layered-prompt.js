@@ -223,7 +223,11 @@ function build(identity = {}, options = {}) {
       + `\n- 如果对方是其他 Agent，可以用 Agent 间的方式交流`);
   }
 
-  return parts.join('\n\n').substring(0, 3000);
+  // [2026-11-29 明德] 上限 3000 → 3600：实例事实卡（local/06-facts.md，注入 ≤700 字）
+  // 一进来就把整段顶破 3000，实测截断落在「同类周期检查合并进 HEARTBEAT.md，」半句上，
+  // 后面的今日动态整段没拼进来（tests/a2a-contexts-identity 的 local 覆盖用例因此红）。
+  // 口径：Layer 2 仍 2500→3000，只有 Layer 3 抬到 3600（Layer 3 才拼时效上下文，本就该更长）。
+  return parts.join('\n\n').substring(0, 3600);
 }
 
 /**
