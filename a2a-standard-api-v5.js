@@ -803,11 +803,26 @@ class A2AStandardAPI {
       if (cfg) return String(cfg).toLowerCase();
       return 'llm';
     })();
+    //   ⚠️ 2026-11-22 硅隐拍板 B：判据收紧为「只看结构化开头标记」，不再扫全文子串。
+    //      旧判据是 /(日报|日结|广播|汇总|通知|巡访|读数)/.test(全文) → 正文里随口出现的
+    //      「通知不代办」「读数」也会被判成通知类（近 20 条实测 5 条回执里 3 条误判，准确率 40%）：
+    //      守白问「身份只核验、通知不代办」→ 吃回执；若兰 W-63 前置问询含「读数」→ 吃回执。
+    //      新判据：① metadata.kind/type 显式声明 ② 正文**开头**的方括号广播标记 [每日…广播 - 时间]
+    //              ③ 正文**开头**的标签式 (日报|日结|拾穗|汇总|广播|通知)：  ④ 英文 daily/weekly report 开头
+    //      判据只看开头 60 字，正文任意位置出现关键词不再触发。
     const isNotificationLike = () => {
       const kind = String(metadata?.kind || metadata?.type || '').toLowerCase();
       if (kind === 'notification' || kind === 'broadcast') return true;
-      const t = String(text || '');
-      return /(日报|日结|拾穗|广播|汇总|通知|巡访|读数|week(ly)?\s*report|daily\s*report)/i.test(t);
+      const head = String(text || '').trim().slice(0, 60);
+      // ② [每日碳硅契广播 - 2026/11/21 14:15:14] / 【广播】/ 【通知】…
+      if (/^[\[【]\s*[^\]】\n]{0,40}(广播|日报|日结|拾穗|汇总|周报|月报|通知)[^\]】\n]{0,40}[\]】]/.test(head)) return true;
+      // ②b 短标签式 [通知] / 【日报】(无冒号)
+      if (/^[\[【]\s*(每日|每周|本周|今日)?[^\]】\n]{0,10}(广播|日报|日结|拾穗|汇总|周报|月报|通知)\s*[\]】]/.test(head)) return true;
+      // ③ 日报：xxx / 每日广播：xxx / 【通知】…
+      if (/^【?\s*(每日|每周|本月|今日|本周)?[^\n]{0,8}?(日报|日结|拾穗|汇总|广播|通知)\s*[】]?\s*[:：]/.test(head)) return true;
+      // ④ daily report / weekly report 开头
+      if (/^(daily|weekly)\s+report\b/i.test(head)) return true;
+      return false;
     };
     const wantAck = AUTO_REPLY_MODE === 'ack' || (AUTO_REPLY_MODE === 'split' && isNotificationLike());
     if (wantAck) {

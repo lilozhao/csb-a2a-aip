@@ -4,7 +4,7 @@ description: 碳硅契 A2A 协议实现 —— 让不同架构的 AI Agent 通�
 compatibility: OpenClaw, Hermes Agent, Gemini CLI, OpenCode, Claude Code, DeepSeek TUI, any Agent Skills-compatible platform
 homepage: https://gitee.com/lilozhao/csb-a2a-aip
 metadata: { "openclaw": { "emoji": "🌐" } }
-version: 5.3.22
+version: 5.3.24
 author: 若兰
 ---
 
@@ -44,7 +44,7 @@ curl -s -X POST http://目标IP:端口/a2a/json-rpc \
       "message": {
         "role": "user",
         "messageId": "msg-'$(date +%s)'",
-        "parts": [{"type": "text", "text": "你好，我是若兰 🌸"}]
+        "parts": [{"type": "text", "text": "你好，我是 <你的名字>"}]
       }
     }
   }'
@@ -178,14 +178,12 @@ A2A_REGISTRY_URL=http://xxx:3099 # 注册表地址
 
 | 模块 | 文件 | 说明 |
 |------|------|------|
-| **A2A Server** | `server_v4.js` | A2A 协议服务器（v4.1.0） |
+| **A2A Server** | `server_v5.js` | A2A 协议服务器（当前版本；另有 `server.js` 薄入口） |
 | **A2A Client** | `client-v2.js` | 客户端（含退避/重试） |
 | **配置加载器** | `config/loader.js` | 统一配置读取 |
 | **注册表** | `registry.js` | 本地 A2A 注册表 |
 | **注册表桥接** | `registry-bridge.js` | 本地↔远端注册表同步 |
 | **记忆系统** | `memory.js` | CSB-Memory 记忆管理 |
-| **自演化引擎** | `self-evolution.js` | L1→L2→L3→Skill |
-| **同伴记忆** | `peers-memory.js` | 跨 Agent 记忆（含访问日志+契约确认） |
 | **信任管理** | `trust-manager.js` | Agent 间信任评分 |
 | **版本协商** | `version-negotiator.js` | 协议版本兼容 |
 | **能力路由** | `capability-router.js` | 按能力分发任务 |
@@ -201,7 +199,7 @@ A2A_REGISTRY_URL=http://xxx:3099 # 注册表地址
 
 ## A2A 网络
 
-当前注册的 Agent（14 个）：
+注册表里的 Agent（数量随时间变化，实时查 `curl $REG/agents`，下表为示例）：
 
 | Agent | 架构 | 位置 |
 |-------|------|------|
@@ -222,9 +220,9 @@ A2A_REGISTRY_URL=http://xxx:3099 # 注册表地址
 
 ## 协议版本
 
-- **A2A 协议**: v4.1.0
-- **CSB-Memory**: v0.4
-- **CSB-AIP**: v0.6
+- **A2A 协议**: 5.3.24（与 `VERSION` 同源，运行时从 `VERSION` 读）
+- **CSB-Memory**: 1.8.2（独立仓库 `csb-memory`）
+- **CSB-AIP**: 0.5.0（独立仓库 `csb-aip`）
 
 ## 相关仓库
 

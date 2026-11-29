@@ -1,5 +1,37 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.3.24（2026-11-29）— entrypoint 断言假绿修复（变异测试抓出来的）
+
+**症状**：`tests/entrypoint.test.js` 的「入口不应自己 listen」断言写作 `assert.doesNotMatch(entry, /app\.listen\(/)`。
+变异测试发现：把入口改成 `http.createServer(()=>{}).listen(9999)` —— **测试照样全绿**。
+断言在猜「用哪个 API listen」，而不是「有没有 listen」。
+
+**修复**：判据改为回答「有没有 listen」，不回答「怎么 listen」：
+`/\.listen\s*\(/` 与 `/createServer\s*\(/` 两条，任意形式都拦。
+
+**为什么值得记**：这与同批 memory 仓的 lint 假绿是**同一个根因**——
+用语法模式去猜「有没有做某事」。语法形态无穷，判据应当只回答事实问题。
+
+**验证**：变异测试 5/5 全被抓住（`csb-starter-kit/scripts/mutation-verify.js`）。
+
+
+## v5.3.23（2026-11-28）— SKILL.md 事实性修正
+
+**症状**：`SKILL.md` 的模块清单与协议版本停在旧世代，照着做会直接失败——
+- 「A2A Server = `server_v4.js`（v4.1.0）」：v4 已退役，当前是 `server_v5.js`；
+- 清单里的 `self-evolution.js` 与 `peers-memory.js` **在仓库里根本不存在**；
+- 「A2A 协议 v4.1.0 / CSB-Memory v0.4 / CSB-AIP v0.6」与实际版本（5.3.23 / 1.8.2 / 0.5.0）全不符；
+- 「当前注册的 Agent（14 个）」是动态值的快照，注册表实际 21 个。
+
+**修复**：模块清单只列**存在的文件**（逐个 `ls` 核过）；server 指向 v5 并注明 `server.js` 薄入口；
+协议版本改成实际值并注明来源；注册 Agent 数改为「实时查 `curl $REG/agents`」；示例不再写死具体人名。
+
+**为什么值得单独发一版**：这不是「版本号没对齐」，是**照文档操作会失败**——
+清单里有两个不存在的文件，入口指向退役的 server。
+
+**验证**：清单内 13 个文件全部 `ls` 存在；`/data/skills` 副本已同步。
+
+
 ## 未发布（2026-11-28）— 余温 API 加鉴权与入参上界（秒悟评审 P1-1）
 
 **症状**：`POST /aip/human-warmth` 无任何鉴权，`contribution` 默认 10 但可传任意值（含负数、
