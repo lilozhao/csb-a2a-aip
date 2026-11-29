@@ -143,7 +143,7 @@ function startInstance({ port, env }) {
 // ─────────────────────────────────────────────────────────────────────
 // I1 + I3：无主密钥 → disabled，且必须带 reason
 // ─────────────────────────────────────────────────────────────────────
-test('I1+I3: 无主密钥 → /health.e2e.status=disabled 且 reason 非空', async () => {
+test('I1+I3: 无主密钥 → /health.e2e.status=disabled（公开面不泄露 reason）', async () => {
   const inst = await startInstance({
     port: 3321,
     env: {
@@ -158,9 +158,18 @@ test('I1+I3: 无主密钥 → /health.e2e.status=disabled 且 reason 非空', as
     assert.ok(h.e2e, '/health 缺 e2e 段');
     assert.strictEqual(h.e2e.status, 'disabled',
       `无主密钥时 status 必须是 disabled（实际 ${h.e2e.status}）`);
-    assert.ok(h.e2e.reason && h.e2e.reason.length > 0,
-      'disabled 必须带 reason —— 降级要说得清为什么');
-    assert.strictEqual(h.e2e.enabled, false);
+    // [2026-11-29 更新断言 · 对齐 2026-11-17 的公开面口径]
+    //   原断言要求公开 /health 的 e2e 段带 reason、且有 e2e.enabled 字段。
+    //   实现后来**有意**改了（a2a-health-public.js:64 有理由）：
+    //     · reason 挪到 **/health/detail**（带鉴权）——公开面写 `reason:"no_master_key"`
+    //       等于对任何人自曝「这段链路是明文」；
+    //     · `enabled` 布尔换成 `encrypted`（enabled ⇔ encrypted=true）。
+    //   这条断言停在旧口径上，于是恒红。
+    //   现在的判据：**公开面说清是哪一态**（status=disabled）、
+    //   **且不泄露 reason**（那是 /health/detail 的职责）。
+    assert.ok(!h.e2e.reason || h.e2e.reason.length === 0,
+      '公开 /health 不该带 e2e.reason —— 别对任何人自曝这段链路明文');
+    assert.strictEqual(h.e2e.encrypted, false, 'disabled 时 encrypted 必须是 false');
   } finally {
     inst.stop();
   }
@@ -175,6 +184,8 @@ test('I2+I3: 有主密钥但出站未真加密 → degraded（不是 enabled）'
     env: {
       A2A_ENCRYPTION_KEY: 'test-master-key-for-e2e-honest-degrade',
       CSB_ENCRYPTION_KEY: 'test-master-key-for-e2e-honest-degrade',
+      // 详细版与 /tasks 同一把锁；本测试从回环打，允许本地免令牌（生产不含这个开关）
+      A2A_TASKS_ALLOW_LOCAL: '1',
     },
   });
   try {
@@ -183,11 +194,12 @@ test('I2+I3: 有主密钥但出站未真加密 → degraded（不是 enabled）'
     assert.strictEqual(h.e2e.status, 'degraded',
       `出站未真加密时必须是 degraded（实际 ${h.e2e.status}）——` +
       '报 enabled 就是方案里点名的「假绿」：对接方会以为可以传敏感数据');
-    assert.strictEqual(h.e2e.reason, 'not_implemented');
-    assert.strictEqual(h.e2e.outboundEncrypted, false);
-    // 兼容字段语义已收紧：enabled=true 只表示「有主密钥」
-    assert.strictEqual(h.e2e.enabled, true,
-      'enabled 是兼容字段，语义为「有主密钥」，不代表出站已加密');
+    // [2026-11-29 更新断言 · 对齐 2026-11-17 的公开面口径] 见上一条测试的说明：
+    //   公开面只有 status + encrypted；reason 与兼容布尔挪到了**带鉴权的详细版**。
+    assert.strictEqual(h.e2e.encrypted, false, 'degraded 时出站未真加密 → encrypted 必须是 false');
+    // 「降级要说得清为什么」这条要求本身仍然成立，只是**换到了该说的地方**：
+    const hd = await getJson(inst.port, '/health/detail');
+    assert.strictEqual(hd.e2e.reason, 'not_implemented', '详细版必须说清为什么降级');
   } finally {
     inst.stop();
   }
