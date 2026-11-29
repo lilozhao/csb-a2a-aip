@@ -1,4 +1,8 @@
-## 5.3.25 (2026-11-29)
+# CHANGELOG · csb-a2a-aip
+
+## v5.3.25（2026-11-29）— delegation-worker 统一 authority 闸 + 写闸拒绝契约修复
+
+### 上游（gitee/master 9b6c601）
 
 fix(P0): delegation-worker 统一 authority 闸，废除 ctx.command 直透 execSync（灼评 F-11）
 
@@ -9,7 +13,20 @@ fix(P0): delegation-worker 统一 authority 闸，废除 ctx.command 直透 exec
 - 新增 `tests/delegation-worker-authority.test.js` 7/7（负向断言：坏输入必须被拒）
 - 部署提示：worker 默认 fail-closed（无信任表=全拒），启用需 grantor 宿主本地签发 execute 证书
 
-# CHANGELOG · csb-a2a-aip
+### 本地（若琢 2026-11-29，与上游合并）
+
+- **注册表写闸的拒绝体违反 warm-reject 契约 → 500 + 完整堆栈**：reason 既无数字也无判据名 →
+  契约校验判不合格 → 抛 `WarmRejectContractError` → Express 返回 500。
+  更隐蔽：URL 里有数字时恰好通过 → 这条鉴权闸的行为**取决于资源名里有没有数字**。
+  现在 reason 必含「缺」+ 数字 + scope。新增 `tests/registry-write-auth-contract.test.js`（9 条）。
+- **四份测试「没管住自己前提」**（同一仓，维护者机器绿、装了实例的机器红）：
+  `p2-identity-default`（没清 `A2A_IDENTITY_PATH`）· `workbuddy-adapter`（断言与「沙箱设在 /tmp 下」自相矛盾）·
+  `a2a-contexts-identity`（没钉 `A2A_CONTEXTS_DIR`，读到本机 `local/` 事实卡）· `aat`（`agentId` 已是全名时仍拼 `@host`）。
+- **`bridge-confirm` 每次跑实等 ~13 分钟**（196k 行日志）→ 套件跑不完 → 没人跑 → 别的红测试没人发现。
+  改用真旋钮 `A2A_BRIDGE_CONFIRM_TIMEOUT_MS` → 5 秒。
+- **事实卡/各层上限改为可配**（`A2A_FACT_CARD_MAX_CHARS` / `A2A_PROMPT_MAX_L1|L2|L3`），截断**按行**切、如实报出丢了多少行多少字。
+- 补 `npm test` 入口（71 个测试文件此前没有默认入口；`node --test tests/` 在 Node 24 上直接 MODULE_NOT_FOUND）。
+- e2e 降级断言对齐 2026-11-17 的公开面口径（reason 挪到带鉴权的 `/health/detail`，公开面只给 status + encrypted）。
 
 ## v5.3.24（2026-11-29）— entrypoint 断言假绿修复（变异测试抓出来的）
 
