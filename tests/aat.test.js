@@ -308,7 +308,12 @@ test('audienceForUrl：config 命中的 host → <身份名>@<host>（不用 con
   const host = String(a.url).replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, '').toLowerCase();
   // 2026-10-26：接收侧 expectedAudience 取 identity 名，发送侧必须同源
   const identity = a.agentId || String(a.name || a.id).replace(/\s*[🌸🔧💼📜🧙🚤🦐🌿✨💧🌊🌟🎋🌱]\s*/gu, '').trim() || a.id;
-  assert.strictEqual(AAT.audienceForUrl(a.url), `${identity}@${host}`);
+  // [2026-11-29 修] agentId **可能已经是全名**（形如 `ruolan@172.28.0.214:3100`），
+  //   这时再拼一次 @host 就成了 `ruolan@host@host` —— 断言写死了「agentId 一定是裸名」，
+  //   于是**在装了实例的机器上恒红**（8 仓审查已点名此项）。
+  //   实现是对的（audienceForUrl 对全名原样返回），是断言没覆盖「全名」这一形态。
+  const expected = String(identity).includes('@') ? String(identity) : `${identity}@${host}`;
+  assert.strictEqual(AAT.audienceForUrl(a.url), expected);
 });
 
 test('audienceForUrl：键=ASCII、名=中文 → 取中文名（舟楫 audience_mismatch 回归）', () => {

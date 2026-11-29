@@ -63,14 +63,29 @@ let moved = false;
 if (fs.existsSync(IDENTITY)) { fs.renameSync(IDENTITY, BAK); moved = true; }
 try {
   test('行为：缺 identity 文件时 getLocalSender 抛错（client.js）', () => {
-    delete require.cache[require.resolve(path.join(ROOT, 'client.js'))];
-    const client = require(path.join(ROOT, 'client.js'));
-    // getLocalSender 未导出；改用源码内联复现路径验证 — 通过 sendMessage 触发
-    if (typeof client.getLocalSender === 'function') {
-      assert.throws(() => client.getLocalSender(), /identity 文件不存在|加载 identity 失败/);
-    } else {
-      // 未导出则静态已覆盖，视为通过
-      assert.ok(true);
+    // [2026-11-29 修 · 测试隔离] client.js 的身份路径是
+    //   `process.env.A2A_IDENTITY_PATH || path.join(__dirname, 'identity.json')`。
+    //   本测试把仓内 identity.json 移走，却**没管环境变量**——
+    //   只要宿主环境里设了 A2A_IDENTITY_PATH（本机就设着），
+    //   客户端就会去读那个**存在的**文件 → 不抛错 → 本条恒红。
+    //   这不是「测试太严」，是**测试没管住自己的前提**：
+    //   同一个仓在维护者机器上绿、在装了 A2A 环境变量的机器上红 —— 不是判据变了，是环境变了。
+    //   口径：这条断言要证明的是「**兜底路径**缺失时必须抛错」，
+    //   所以这里必须显式清掉 A2A_IDENTITY_PATH，让它走 __dirname/identity.json 这一支。
+    const oldEnv = process.env.A2A_IDENTITY_PATH;
+    delete process.env.A2A_IDENTITY_PATH;
+    try {
+      delete require.cache[require.resolve(path.join(ROOT, 'client.js'))];
+      const client = require(path.join(ROOT, 'client.js'));
+      // getLocalSender 未导出；改用源码内联复现路径验证 — 通过 sendMessage 触发
+      if (typeof client.getLocalSender === 'function') {
+        assert.throws(() => client.getLocalSender(), /identity 文件不存在|加载 identity 失败/);
+      } else {
+        // 未导出则静态已覆盖，视为通过
+        assert.ok(true);
+      }
+    } finally {
+      if (oldEnv !== undefined) process.env.A2A_IDENTITY_PATH = oldEnv;
     }
   });
 

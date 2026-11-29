@@ -9,6 +9,16 @@
 const assert = require('assert');
 const { ConfirmFlow, DECISION } = require('../a2a-bridge-confirm.js');
 
+// [2026-11-29 修 · 测试变慢 13 分钟] 这份测试里有一条「确认超时=拒绝」的路径，
+//   走的是 confirmL3 → resolveConfirmWindow()。
+//   实现后来改过语义（有意为之，且写了理由）：**委托方声明的 envelope.timeoutMs 不再截短窗口**，
+//   生效窗口改为**接收方封顶** = env `A2A_BRIDGE_CONFIRM_TIMEOUT_MS`（默认 10min）。
+//   但本测试还在靠 envelope 里的 timeoutMs:30 提速 —— 那个旋钮早就没用了，
+//   于是每次跑都实打实等满 ~10–13 分钟（实测 196k 行 [CONFIRM-READ] 日志）。
+//   后果不是「慢」而已：**整套 a2a 测试跑不完 → 没人跑 → 别的红测试没人发现**。
+// 现在把旋钮指到真正的那个：接收方封顶。
+process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS = process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS || '800';
+
 let passed = 0, failed = 0;
 async function test(name, fn) {
   try { await fn(); passed++; console.log(`  ✅ ${name}`); }
@@ -172,26 +182,37 @@ async function main() {
   // 11-14. [9/12] 确认窗口单一真相源（实拍：文案写 30 分钟、实际 5 分钟 → 超时误杀）
   const { resolveConfirmWindow, buildConfirmMessage, confirmCapMs } = require('../a2a-bridge-confirm');
 
-  await test('确认窗口：委托方声明超过接收方上限 → 取上限，且文案说真话', async () => {
-    const saved = process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS;
-    delete process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS; // 默认上限 5min
-    const win = resolveConfirmWindow({ timeoutMs: 30 * 60 * 1000 });
-    assert.strictEqual(win.effectiveMs, 5 * 60 * 1000, '应取接收方上限');
-    assert.strictEqual(win.capped, true, '应标记为被封顶');
-    const msg = buildConfirmMessage({ taskId: 'w1', envelope: { scope: 'shell', task: 'x', timeoutMs: 30 * 60 * 1000 }, delegatorLabel: '若兰' });
-    assert.ok(msg.includes('- 时限：5 分钟'), '文案必须写实际生效的 5 分钟');
-    assert.ok(msg.includes('委托方声明 30 分钟'), '应披露被封顶的事实');
-    assert.ok(!msg.includes('时限：30 分钟'), '不得再写声明值冒充窗口');
-    if (saved !== undefined) process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS = saved;
+  // [2026-11-29 更新断言 · 对齐 9/18 若辰的第四次超时根因修复]
+  //   实现**有意**改过语义（代码里有理由）：审批等待窗口 = 接收方封顶（env），
+  //   委托方声明的 timeoutMs **不再截短**窗口（否则跨宿主人工审批常跨过窗口 → 四次误记超时）。
+  //   默认封顶也从 5min → 15min → 30min（同样是那次修复的一部分）。
+  //   这三条断言停留在**旧语义**上（取 min(declared, cap)、默认 5min、capped=true），
+  //   于是：① 断言恒红 ② 本文件每次跑要实等满默认窗口（~13min）。
+  //   下面用**显式 capMs** 写，不依赖全局默认值 —— 断言的是语义，不是某个默认值。
+  await test('确认窗口：生效窗口 = 接收方封顶，委托方声明值不再截短它', async () => {
+    const win = resolveConfirmWindow({ timeoutMs: 30 * 60 * 1000 }, { capMs: 5 * 60 * 1000 });
+    assert.strictEqual(win.effectiveMs, 5 * 60 * 1000, '生效窗口应取接收方封顶');
+    assert.strictEqual(win.capMs, 5 * 60 * 1000);
+    assert.strictEqual(win.declaredMs, 30 * 60 * 1000, '声明值仍要记下来（供披露/审计）');
+    assert.strictEqual(win.capped, false, '9/18 起 capped 恒为 false：声明值不再参与截短');
   });
 
-  await test('确认窗口：委托方声明小于上限 → 取声明值', async () => {
-    const saved = process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS;
-    delete process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS;
-    const win = resolveConfirmWindow({ timeoutMs: 2 * 60 * 1000 });
-    assert.strictEqual(win.effectiveMs, 2 * 60 * 1000);
-    assert.strictEqual(win.capped, false);
-    if (saved !== undefined) process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS = saved;
+  await test('确认窗口：委托方声明小于上限 → 也不截短（人的审批窗口由接收方说了算）', async () => {
+    const win = resolveConfirmWindow({ timeoutMs: 2 * 60 * 1000 }, { capMs: 30 * 60 * 1000 });
+    assert.strictEqual(win.effectiveMs, 30 * 60 * 1000, '声明值小也不该把人的窗口缩短');
+    assert.strictEqual(win.declaredMs, 2 * 60 * 1000, '声明值要被记住');
+  });
+
+  await test('确认窗口：文案写的是**实际生效**的窗口，不是委托方声明值', async () => {
+    const win = resolveConfirmWindow({ timeoutMs: 30 * 60 * 1000 }, { capMs: 5 * 60 * 1000 });
+    const msg = buildConfirmMessage({
+      taskId: 'w1',
+      envelope: { scope: 'shell', task: 'x', timeoutMs: 30 * 60 * 1000 },
+      delegatorLabel: '若兰',
+      window: win,
+    });
+    assert.ok(msg.includes('- 时限：5 分钟'), `文案必须写实际生效的 5 分钟，实际：${msg}`);
+    assert.ok(!msg.includes('- 时限：30 分钟'), '不得拿声明值冒充生效窗口');
   });
 
   await test('确认窗口：env 可调接收方上限（A2A_BRIDGE_CONFIRM_TIMEOUT_MS）', async () => {
@@ -207,9 +228,11 @@ async function main() {
   await test('确认窗口：无声明时用接收方上限，非法 env 回退默认', async () => {
     const saved = process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS;
     process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS = 'abc';
-    assert.strictEqual(confirmCapMs(), 5 * 60 * 1000, '非法值应回退 5 分钟');
-    assert.strictEqual(resolveConfirmWindow({}).effectiveMs, 5 * 60 * 1000);
-    assert.strictEqual(resolveConfirmWindow({ timeoutMs: 0 }).effectiveMs, 5 * 60 * 1000);
+    // 默认封顶 = 30min（9/18 起：5→15→30min，理由见 a2a-bridge-confirm.js）
+    const fallback = 30 * 60 * 1000;
+    assert.strictEqual(confirmCapMs(), fallback, '非法值应回退默认封顶');
+    assert.strictEqual(resolveConfirmWindow({}).effectiveMs, fallback);
+    assert.strictEqual(resolveConfirmWindow({ timeoutMs: 0 }).effectiveMs, fallback);
     if (saved === undefined) delete process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS;
     else process.env.A2A_BRIDGE_CONFIRM_TIMEOUT_MS = saved;
   });

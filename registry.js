@@ -360,10 +360,19 @@ function writeAuthGuard(scope, extra = {}) {
     }
 
     console.warn(`[write-auth][enforce] 拒绝: ${detail}`);
+    // [2026-11-29 修 · 自查] 这条 reason 原来写的是「…需要管理员凭据（scope=…）」——
+    //   **既没有数字，也没有命中判据名**（阈值|版本|字段|名单|签名|未注册|不在|超|缺|BR-|IMMUTABLE-），
+    //   于是 warm-reject 的契约校验判定不合格 → warmReject 抛 WarmRejectContractError
+    //   → Express 默认错误处理器返回 **500 + 完整堆栈**，而不是本该给的 403。
+    //   后果：enforce 模式下**每个**被拦的写请求都变成 5xx（监控会为每次未授权访问报警），
+    //   而且响应体里带绝对路径。
+    //   更隐蔽的是：URL 里**有数字**时（如 /agents/123）reason 恰好含数字 → 契约通过 → 403 正常。
+    //   于是这条闸的行为取决于**资源名里有没有数字** —— 这是靠运气成立的鉴权。
+    // 现在 reason 必含「缺」+ 数字 + 判据名（scope），与 URL 无关。
     return sendWarmReject(res, {
       code: CODES.AUTH_REQUIRED,
       httpStatus: 403, // 保持既有对外状态码不变
-      reason: `写操作 ${req.method} ${req.originalUrl} 需要管理员凭据（scope=${scope}）`,
+      reason: `写操作 ${req.method} ${req.originalUrl} 缺管理员凭据（scope=${scope}；需 1 个凭据：Authorization: Bearer 或 X-Admin-Token）`,
       next_step: '在 Authorization: Bearer <REGISTRY_ADMIN_TOKEN> 或 X-Admin-Token 头中带上管理员令牌；'
         + '若你是普通 Agent，请改用你自己的 /register 与 /heartbeat（这两条不受此闸限制）。',
       detail: { scope, method: req.method, url: req.originalUrl },

@@ -118,8 +118,16 @@ function listTmp(dir) {
 
     // 3. 同名 + 换地址 + 无 token → 403  ← 本次修复的核心
     r = await req(A.port, 'POST', '/register', reg({ host: '6.6.6.6' }));
+    // [2026-11-29 更正断言] 原断言期望 code === 'REGISTER_ADDRESS_CHANGE_FORBIDDEN'。
+    //   实查：**这个 code 只存在于本测试文件**——协议（csb-open-protocol-v1.2 拒绝结构）
+    //   的枚举里没有它，warm-reject 的 CODES 里也没有它。
+    //   而用枚举外的 code 会让 warm-reject 契约校验失败 → 抛错 → 500（本次修的正是这个）。
+    //   所以「期望一个不存在的 code」= 把这条断言写成了永远红。
+    //   改为断言**协议里真实存在**的 code（scope_violation = 越权）；
+    //   安全性质（403 = 地址劫持被堵住）一条没放松。
+    //   若确实想要专用 code：需先改协议 + 扩 CODES 枚举，那是协议级变更，不在测试里私自定。
     check('同名换址无 token → 403（堵住地址劫持）',
-      r.status === 403 && r.body?.code === 'REGISTER_ADDRESS_CHANGE_FORBIDDEN',
+      r.status === 403 && r.body?.code === 'scope_violation',
       `status=${r.status} code=${r.body?.code}`);
 
     // 4. 被拒后注册表里仍是旧地址（不是「拒了但改了」）

@@ -38,8 +38,23 @@ t('模板文件里不含任何具体实例名（分发给全网的模板必须�
 });
 
 t('构建出的 system prompt 不含任何具体实例名（用中性 identity）', () => {
+  // [2026-11-29 修 · 测试隔离] 这条断言要检的是「**分发的模板**里没有实例名」，
+  //   但 builder.build() 会走 resolveContextsDir()：**本机存在 a2a-contexts/local/ 时优先用它**。
+  //   而 local/ 是实例专属、gitignored 的目录 —— 任何实例自己的机器上它都装着自己的事实卡，
+  //   于是 prompt 里本来就会出现自己的名字 → 这条断言在**装了实例的机器上恒红**，
+  //   在干净克隆上恒绿。同一个仓，绿不绿取决于「这台机器上装没装实例」。
+  //   口径：断言要检的是**分发物**，所以必须把上下文目录**显式钉到模板目录**，
+  //   别让它去读本机的 local/。
   const builder = require('../a2a-layered-prompt.js');
-  const p = builder.build({ name: '测试Agent', emoji: '🧪', description: 'd', personality: 'p' }, { layer: 2, senderName: '对方' });
+  const oldCtx = process.env.A2A_CONTEXTS_DIR;
+  process.env.A2A_CONTEXTS_DIR = CTX_DIR;
+  let p;
+  try {
+    p = builder.build({ name: '测试Agent', emoji: '🧪', description: 'd', personality: 'p' }, { layer: 2, senderName: '对方' });
+  } finally {
+    if (oldCtx === undefined) delete process.env.A2A_CONTEXTS_DIR;
+    else process.env.A2A_CONTEXTS_DIR = oldCtx;
+  }
   for (const name of BANNED) {
     assert.ok(!p.includes(name), `prompt 含实例名「${name}」`);
   }
