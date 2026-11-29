@@ -21,6 +21,57 @@ const path = require('path');
 const CONTEXTS_DIR = path.join(__dirname, 'a2a-contexts');
 
 /**
+ * 分层 prompt 的各层上限（字符数）与事实卡上限。
+ *
+ * 为什么从写死改成可配（2026-11-29 自查）：
+ *   这些数字此前全是硬编码，于是出现过这样的事——明德把 Layer 3 从 3000 抬到 3600，
+ *   **事实卡仍卡在 700**，结果一张写好的事实卡从尾部被截掉（链接首当其冲）。
+ *   写死 + 静默截断 = 「上限是多少」和「上限是谁定的」两件事都说不清。
+ *   现在：环境变量可配、截断**按行切**（不切半行）、并**如实报出丢了多少**。
+ *
+ * 口径：默认值与之前完全一致（行为不变）；改动只发生在显式设置环境变量时。
+ */
+const LIMITS = {
+  layer1: numEnv('A2A_PROMPT_MAX_L1', 2500),
+  layer2: numEnv('A2A_PROMPT_MAX_L2', 3000),
+  layer3: numEnv('A2A_PROMPT_MAX_L3', 3600),
+  factCard: numEnv('A2A_FACT_CARD_MAX_CHARS', 700),
+};
+
+function numEnv(name, fallback) {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+
+/**
+ * 按**行**截断（不切半行），并如实报出丢了多少。
+ * 切半行会把链接、代码块、表格切坏——那比截短更糟。
+ * @returns {{text:string, droppedChars:number, droppedLines:number, truncated:boolean}}
+ */
+function truncateByLines(text, maxChars) {
+  if (text.length <= maxChars) {
+    return { text, droppedChars: 0, droppedLines: 0, truncated: false };
+  }
+  const lines = text.split('\n');
+  const kept = [];
+  let used = 0;
+  let droppedLines = 0;
+  for (const line of lines) {
+    const need = used === 0 ? line.length : used + 1 + line.length;
+    if (need > maxChars) { droppedLines++; continue; }
+    kept.push(line);
+    used = need;
+  }
+  const out = kept.join('\n');
+  return {
+    text: out,
+    droppedChars: text.length - out.length,
+    droppedLines,
+    truncated: true,
+  };
+}
+
+/**
  * 解析实际使用的上下文目录（优先级从高到低）：
  *   1. 环境变量 A2A_CONTEXTS_DIR
  *   2. <repo>/a2a-contexts/local/ （**实例专属**，已 gitignore —— 放你自己的身份）
@@ -138,20 +189,26 @@ function build(identity = {}, options = {}) {
   //        缺文件时零副作用（其他实例不会因此改变行为）。
   //   位置：放在 Layer 1 里，因为本实例 identity.json 是 autoReplyLayer=1（只要身份层）——
   //        放 Layer 2 的话 layer=1 实例永远读不到（2026-11-26 踩过：加了事实卡仍答不知道）。
-  //   截断：最多 700 字 —— 整段 prompt 上限只有 2500/3000，别让事实卡把别人挤掉。
+  //   截断：默认最多 700 字（可配 A2A_FACT_CARD_MAX_CHARS）—— 整段 prompt 上限只有 2500/3000/3600，
+  //        别让事实卡把别人挤掉。但**按行切**，不切半行（切半行会切坏链接/表格）；
+  //        且如实报出丢了多少行多少字，不静默吃掉尾部。
   const facts = readContext('06-facts.md');
   if (facts) {
     const factLines = facts.split('\n').filter(l => l.trim() && !l.startsWith('# ')).join('\n').trim();
     if (factLines.length > 50) {
+      const cut = truncateByLines(factLines, LIMITS.factCard);
       parts.push(`\n## 已知事实（本实例 · 只答这里写了的；没写的一律「不确定」）\n`
-        + factLines.slice(0, 700)
-        + (factLines.length > 700 ? '\n…（事实卡过长，已截断）' : ''));
+        + cut.text
+        + (cut.truncated
+          ? `\n…（事实卡超 ${LIMITS.factCard} 字，已截断：丢掉 ${cut.droppedLines} 行 / ${cut.droppedChars} 字。` +
+            `调大请设 A2A_FACT_CARD_MAX_CHARS，或把要点前移）`
+          : ''));
     }
   }
 
   // Layer 1 结果（如果只需要 Layer 1）
   if (layer < 2) {
-    return parts.join('\n\n').substring(0, 2500);
+    return parts.join('\n\n').substring(0, LIMITS.layer1);
   }
 
   // ═══════════════════════════════════
@@ -197,7 +254,7 @@ function build(identity = {}, options = {}) {
   if (layer < 3) {
     // [美硅 2026-10-24] 上限 2500 → 3000：加了「运行时事实」块后原来正好被截断，
     // 尾部（行为规范等）被切掉。事实块不能把别的内容挤出去。
-    return parts.join('\n\n').substring(0, 3000);
+    return parts.join('\n\n').substring(0, LIMITS.layer2);
   }
 
   // ═══════════════════════════════════
@@ -227,7 +284,7 @@ function build(identity = {}, options = {}) {
   // 一进来就把整段顶破 3000，实测截断落在「同类周期检查合并进 HEARTBEAT.md，」半句上，
   // 后面的今日动态整段没拼进来（tests/a2a-contexts-identity 的 local 覆盖用例因此红）。
   // 口径：Layer 2 仍 2500→3000，只有 Layer 3 抬到 3600（Layer 3 才拼时效上下文，本就该更长）。
-  return parts.join('\n\n').substring(0, 3600);
+  return parts.join('\n\n').substring(0, LIMITS.layer3);
 }
 
 /**
@@ -237,4 +294,4 @@ function buildForEval(identity) {
   return build(identity, { layer: 3, senderName: '评测员' });
 }
 
-module.exports = { build, buildForEval };
+module.exports = { build, buildForEval, truncateByLines, LIMITS };
