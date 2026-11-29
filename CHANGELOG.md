@@ -1,5 +1,20 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.3.24（2026-11-29）— entrypoint 断言假绿修复（变异测试抓出来的）
+
+**症状**：`tests/entrypoint.test.js` 的「入口不应自己 listen」断言写作 `assert.doesNotMatch(entry, /app\.listen\(/)`。
+变异测试发现：把入口改成 `http.createServer(()=>{}).listen(9999)` —— **测试照样全绿**。
+断言在猜「用哪个 API listen」，而不是「有没有 listen」。
+
+**修复**：判据改为回答「有没有 listen」，不回答「怎么 listen」：
+`/\.listen\s*\(/` 与 `/createServer\s*\(/` 两条，任意形式都拦。
+
+**为什么值得记**：这与同批 memory 仓的 lint 假绿是**同一个根因**——
+用语法模式去猜「有没有做某事」。语法形态无穷，判据应当只回答事实问题。
+
+**验证**：变异测试 5/5 全被抓住（`csb-starter-kit/scripts/mutation-verify.js`）。
+
+
 ## v5.3.23（2026-11-28）— SKILL.md 事实性修正
 
 **症状**：`SKILL.md` 的模块清单与协议版本停在旧世代，照着做会直接失败——

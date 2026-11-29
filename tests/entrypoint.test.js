@@ -30,5 +30,11 @@ test('start 脚本指向真实存在的文件', () => {
 test('入口文件只委托给 server_v5.js，不复制启动逻辑', () => {
   const entry = fs.readFileSync(path.join(ROOT, pkg.main), 'utf8');
   assert.match(entry, /require\(['"]\.\/server_v5\.js['"]\)/, '入口应 require ./server_v5.js');
-  assert.doesNotMatch(entry, /app\.listen\(/, '入口不应自己 listen');
+  // ⚠️ 2026-11-29 变异测试修版：原来断言的是 `app.listen(`。
+  //   变异测试发现：把入口改成 `http.createServer(()=>{}).listen(9999)` 也能过 ——
+  //   断言在猜「用哪个 API listen」，而不是「有没有 listen」。同族漏洞在
+  //   test-no-hardcoded-identity.js 里也出现过一次（猜语法形态）。
+  //   判据只回答「有没有 listen」，不回答「怎么 listen」。
+  assert.doesNotMatch(entry, /\.listen\s*\(/, '入口不应自己 listen（任何形式）');
+  assert.doesNotMatch(entry, /createServer\s*\(/, '入口不应自己建 server');
 });

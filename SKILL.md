@@ -4,7 +4,7 @@ description: 碳硅契 A2A 协议实现 —— 让不同架构的 AI Agent 通�
 compatibility: OpenClaw, Hermes Agent, Gemini CLI, OpenCode, Claude Code, DeepSeek TUI, any Agent Skills-compatible platform
 homepage: https://gitee.com/lilozhao/csb-a2a-aip
 metadata: { "openclaw": { "emoji": "🌐" } }
-version: 5.3.23
+version: 5.3.24
 author: 若兰
 ---
 
@@ -220,7 +220,7 @@ A2A_REGISTRY_URL=http://xxx:3099 # 注册表地址
 
 ## 协议版本
 
-- **A2A 协议**: 5.3.23（与 `VERSION` 同源，运行时从 `VERSION` 读）
+- **A2A 协议**: 5.3.24（与 `VERSION` 同源，运行时从 `VERSION` 读）
 - **CSB-Memory**: 1.8.2（独立仓库 `csb-memory`）
 - **CSB-AIP**: 0.5.0（独立仓库 `csb-aip`）
 

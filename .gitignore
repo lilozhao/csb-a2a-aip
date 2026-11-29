@@ -133,5 +133,18 @@ config/agents.local.json.bak-*
 # 本地临时目录（OpenClaw 工具用）
 .openclaw/
 
-# 2026-11-09 明德：A2A_TASKS_TOKEN 落盘处（0600），绝不入库
-tokens/
+# [若琢 2026-11-29] 实例本机资产不入库
+#   起因：修 entrypoint 断言时用 `git add -A`，把 agent.json / llm.*.json
+#   （含本机 LLM 配置与 apiKeyEnv 指向）一并提交 —— 本机资产不该进公共仓。
+#   agent.json 描述的是**这台实例**（publicHost/port/能力），换实例就失效。
+agent.json
+llm.*.json
+.local-patches/
+
+# [若琢 2026-11-29] 实例本机资产不入库
+#   起因：修 entrypoint 断言时用 `git add -A`，把 agent.json / llm.*.json
+#   （含本机 LLM 配置与 apiKeyEnv 指向）一并提交 —— 本机资产不该进公共仓。
+#   agent.json 描述的是**这台实例**（publicHost/port/能力），换实例就失效。
+agent.json
+llm.*.json
+.local-patches/
