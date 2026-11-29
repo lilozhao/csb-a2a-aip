@@ -1,3 +1,14 @@
+## 5.3.25 (2026-11-29)
+
+fix(P0): delegation-worker 统一 authority 闸，废除 ctx.command 直透 execSync（灼评 F-11）
+
+- 入口 `requireAuthority`：无证书 / 伪造 / 级别不足（<execute）一律拒绝并留痕（复用 delegation-manager，与 delegation-handler 同源同尺）
+- query handler：`ctx.command` 直透 `execSync` 已废除；只允许 `DELEGATION_QUERY_SCRIPTS` 白名单内只读脚本（execFile 无 shell）或 http(s) GET
+- reply/post handler：发帖/回帖字段字符级消毒（`FORBIDDEN` 集合），命中整体拒绝，不做静默清洗
+- 拒绝不 ACK（端点无幂等键，防重复落库）；全部拒绝事件落本地委托审计
+- 新增 `tests/delegation-worker-authority.test.js` 7/7（负向断言：坏输入必须被拒）
+- 部署提示：worker 默认 fail-closed（无信任表=全拒），启用需 grantor 宿主本地签发 execute 证书
+
 # CHANGELOG · csb-a2a-aip
 
 ## v5.3.24（2026-11-29）— entrypoint 断言假绿修复（变异测试抓出来的）
