@@ -11,6 +11,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const WORKSPACE = process.argv[2] || '/home/node/.openclaw/workspace';
 const OUTPUT_DIR = process.argv[3] || path.join(__dirname, 'a2a-contexts');
@@ -232,7 +233,7 @@ ${selected.join('\n') || '无规则'}
 
 // ========== Layer 3: 今日上下文 ==========
 function generateTodayContext() {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = cstNow().slice(0, 10);
   const todayFile = `memory/${today}.md`;
   const todayContent = readFile(todayFile);
   

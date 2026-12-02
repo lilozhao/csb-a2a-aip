@@ -963,10 +963,17 @@ const inboundAuthHook = (req, res, next) => {
         if (md && typeof md === 'object') md[AAT_VERIFIED] = true;
       }
     }
-    // 名单为空（注册表没读到）时，enforce 一律降为 shadow：
-    //   宁可少拦，不可把「我们看不见名单」变成「把所有人关在门外」。
-    const effMode = (inboundAuthMode === inboundAuth.MODE.ENFORCE && inboundKnown.size === 0)
-      ? inboundAuth.MODE.SHADOW : inboundAuthMode;
+    // [F-04 / 2026-12-02] 名单为空时**不再**从 enforce 降级为 shadow（评审 P1）。
+    //   旧注释写「宁可少拦」——但那等于：只要注册表读不到，严格模式自动退回放行。
+    //   从「我们看不见名单」推出「那就放行」是 fail-open；正确方向是 fail-closed：
+    //   既然开了 enforce 却拿不到名单，就不能假装自己在enforce。
+    //   处理：仍按 enforce 判定（A/B 拦），并在响应头与 /health 标 degraded，
+    //   让"名单读不到"这件事**可见**，而不是悄悄变成放行。
+    const listUnavailable = inboundAuthMode === inboundAuth.MODE.ENFORCE && inboundKnown.size === 0;
+    const effMode = inboundAuthMode;
+    if (listUnavailable) {
+      res.setHeader('X-Inbound-Auth', 'enforce-no-list');
+    }
     const d = inboundAuth.decide(c, effMode);
     if (d.record) {
       // [2026-11-08 若兰] vantage：经 frp 隧道的调用来源在 A2A 层看来是本机，
@@ -1111,6 +1118,9 @@ const { buildPublicHealth } = require('./a2a-health-public');
 //   缘起：舟楫部署后 data/trust/trust-evidence.jsonl 未落盘 —— 免确认"可审计"只成立一半。
 //   外部只读侧要能核"账本在不在 + 最后一条什么时候"。
 const trustEvidenceModule = require('./a2a-trust-evidence');
+// [A-28 / 2026-12-02] 证据账本是否装配 —— /health 要能报，而不是只有一行 console.warn。
+//   这里按「模块可用 + 装配处已注入 recordEvidence」判定；装配失败会在下方 try 里置 false。
+let _evidenceWired = Boolean(trustEvidenceModule && typeof trustEvidenceModule.delegateCompleted === 'function');
 function trustHealthSection() {
   try { return trustEvidenceModule.ledgerHealth(); }
   catch (e) { return { error: e.message, probeEndpoint: '/health/trust-probe' }; }
@@ -1182,10 +1192,77 @@ app.get('/health', (req, res) => {
     },
   };
 
+  // ══════════════════════════════════════════════════════════════════
+  // [F-08 / F-09 / A-28 · 2026-12-02] /health 判据补全（评审 P1）
+  //
+  //   原 degradedReason 只收三项（配置/注册表/审计链）。后果：一个
+  //   「有密钥但出站明文 + 入站不鉴权 + 限流没挂」的实例照样报 status:"ok"。
+  //   这正是本仓自己反复批评的假绿，只是从「硬编码 ok」挪到了「判据不全」。
+  //   现在把三项补进来，并且每项都给出可机械核对的字段（不是散文）。
+  // ══════════════════════════════════════════════════════════════════
+  const e2eCheck = (() => {
+    try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
+  })();
+  checks.e2e = {
+    ok: e2eCheck.state === 'enabled',
+    state: e2eCheck.state || 'unknown',
+    hint: e2eCheck.state === 'enabled' ? null
+      : (e2eCheck.state === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
+  };
+  checks.inboundAuth = {
+    ok: inboundAuthMode === inboundAuth.MODE.ENFORCE,
+    mode: inboundAuthMode,
+    hint: inboundAuthMode === inboundAuth.MODE.ENFORCE ? null
+      : '入站不校验调用者身份（A2A_INBOUND_AUTH_MODE=shadow/off）',
+  };
+  checks.rateLimiter = (() => {
+    try {
+      const st = rateLimiter.getStats();
+      const buckets = st.buckets != null ? st.buckets : st.totalBuckets;
+      return { ok: buckets !== 0 && st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
+    } catch (e) { return { ok: false, hint: `限流未挂载：${e.message}` }; }
+  })();
+  // [F-09] csb-security 缺失是静默降级：握手端点不挂载、异常检测返回 null，
+  //   但此前 /health 里没有任何字段。现在给 source / mounted 两项。
+  checks.security = (() => {
+    try {
+      const { getSecurityStatus } = require('./security-adapter');
+      const st = typeof getSecurityStatus === 'function' ? getSecurityStatus() : null;
+      if (!st) return { ok: null, note: 'security-adapter 未提供状态' };
+      return { ok: st.handshakeMounted === true, source: st.source, handshakeMounted: st.handshakeMounted, anomalyEnabled: st.anomalyEnabled };
+    } catch (e) { return { ok: false, source: 'unavailable', handshakeMounted: false, hint: `csb-security 不可用：${e.message}` }; }
+  })();
+  // [A-28] 证据账本未装配 → 信任等级会恒停 L0，但此前只有一行 console.warn。
+  checks.trustEvidence = {
+    ok: _evidenceWired === true,
+    wired: _evidenceWired === true,
+    hint: _evidenceWired === true ? null : '证据账本未装配：信任等级不会增长（recordEvidence 未注入）',
+  };
+
   let status = 'ok';
   let degradedReason = [];
   if (!checks.configResolved.ok) { status = 'degraded'; degradedReason.push('registry 配置未解析'); }
   if (!checks.registryReachable.ok) { status = 'degraded'; degradedReason.push(`注册表不可达（onlineAgents=0, DHT=${dhtLevel}）`); }
+  // F-08：三项判据落地。`inboundAuth` 在 enforce 之外一律计入 degraded ——
+  //   这与「默认 shadow」并存是故意的：默认值不等于健康值，观察期就该显示 degraded。
+  if (!checks.e2e.ok) { status = 'degraded'; degradedReason.push(`E2E ${checks.e2e.state}`); }
+  if (!checks.inboundAuth.ok) { status = 'degraded'; degradedReason.push(`入站鉴权 ${checks.inboundAuth.mode}（未 enforce）`); }
+  if (!checks.rateLimiter.ok) { status = 'degraded'; degradedReason.push(`限流${checks.rateLimiter.hint || '不可用'}`); }
+  if (checks.security && checks.security.ok === false) {
+    status = 'degraded';
+    degradedReason.push(`csb-security ${checks.security.source || 'unavailable'}（握手未挂载）`);
+  }
+  if (!checks.trustEvidence.ok) { status = 'degraded'; degradedReason.push('证据账本未装配（信任等级恒 L0）'); }
+  // [F-07] 任务持久化写失败 → 状态只在内存，重启即丢。此前是空 catch，无人知晓。
+  const taskStats = taskStore.getStats();
+  checks.taskPersistence = {
+    ok: !(taskStats.persistence && taskStats.persistence.saveFailures > 0),
+    saveFailures: taskStats.persistence ? taskStats.persistence.saveFailures : null,
+    path: taskStats.persistence ? taskStats.persistence.path : null,
+    hint: taskStats.persistence && taskStats.persistence.saveFailures > 0
+      ? `写盘失败 ${taskStats.persistence.saveFailures} 次：${taskStats.persistence.lastSaveError}` : null,
+  };
+  if (!checks.taskPersistence.ok) { status = 'degraded'; degradedReason.push(`任务持久化失败（${checks.taskPersistence.saveFailures} 次）`); }
   // [2026-11-02 P0-0] 审计不可验 → 也算 degraded：对外承诺「可审计」的凭据没了
   const auditStatus = auditHealthSection();
   if (!auditStatus.chainValid) { status = 'degraded'; degradedReason.push(`审计链${auditStatus.reason || '不可验'}`); }

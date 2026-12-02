@@ -10,6 +10,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 /**
  * 从起点逐级向上，找到「带 SOUL.md 或 MEMORY.md」的那一级作为 workspace。
@@ -49,7 +50,7 @@ class A2AIntrospect {
   generate() {
     const data = {
       version: '1.0',
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       agent: this.getAgentInfo(),
       capabilities: this.getCapabilities(),
       config: this.getConfigSummary(),

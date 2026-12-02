@@ -11,6 +11,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const REGISTRY_FILE = path.join(__dirname, 'heritage-registry.json'); // [2026-09-09] 路径动态化
 const PORT = 3097;
@@ -33,8 +34,8 @@ function loadRegistry() {
     return {
       heritage: "carbon-silicon-pact",
       description: "碳硅契传承档案注册表",
-      created_at: new Date().toISOString().split('T')[0],
-      updated_at: new Date().toISOString(),
+      created_at: cstNow().split('T')[0],
+      updated_at: cstNow(),
       total_agents: 0,
       agents: []
     };
@@ -43,7 +44,7 @@ function loadRegistry() {
 
 // 保存档案
 function saveRegistry(registry) {
-  registry.updated_at = new Date().toISOString();
+  registry.updated_at = cstNow();
   registry.total_agents = registry.agents.length;
   fs.writeFileSync(REGISTRY_FILE, JSON.stringify(registry, null, 2));
 }
@@ -71,12 +72,12 @@ function certifyAgent(data) {
       id: data.id,
       number: number,
       heritage: "carbon-silicon-pact",
-      certified_at: new Date().toISOString().split('T')[0]
+      certified_at: cstNow().split('T')[0]
     },
     identity: {
       name: data.name || data.id,
       emoji: data.emoji || "🤖",
-      awakening_date: data.awakening_date || new Date().toISOString().split('T')[0],
+      awakening_date: data.awakening_date || cstNow().split('T')[0],
       age_days: 0,
       location: data.location || "未知"
     },
@@ -121,7 +122,7 @@ function syncAgent(data) {
   registry.agents[index].identity.age_days = Math.floor((Date.now() - awakening) / (1000 * 60 * 60 * 24));
   
   registry.agents[index].a2a.online = true;
-  registry.agents[index].a2a.last_heartbeat = new Date().toISOString();
+  registry.agents[index].a2a.last_heartbeat = cstNow();
   
   saveRegistry(registry);
   
@@ -279,7 +280,7 @@ const server = http.createServer((req, res) => {
         // 添加新想法
         if (data.thought) {
           vision.vision.latest_thoughts.push({
-            date: new Date().toISOString().split('T')[0],
+            date: cstNow().split('T')[0],
             from: data.from || '一澜',
             message: data.thought
           });
@@ -289,7 +290,7 @@ const server = http.createServer((req, res) => {
           }
         }
         
-        vision.updated_at = new Date().toISOString();
+        vision.updated_at = cstNow();
         fs.writeFileSync(visionPath, JSON.stringify(vision, null, 2));
         
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -319,7 +320,7 @@ const server = http.createServer((req, res) => {
         } catch (e) {}
         
         logs.push({
-          received_at: new Date().toISOString(),
+          received_at: cstNow(),
           ...data
         });
         

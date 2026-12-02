@@ -32,6 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const AAT_TTL = 300;              // 5 分钟
 const AAT_MAX_DRIFT = 300;        // iat 偏差上限
@@ -102,7 +103,7 @@ let _jtiLastWriteError = null;
 function _persistJti(jti, exp) {
   try {
     fs.mkdirSync(path.dirname(AAT_JTI_FILE), { recursive: true });
-    fs.appendFileSync(AAT_JTI_FILE, JSON.stringify({ jti, exp, at: new Date().toISOString() }) + '\n');
+    fs.appendFileSync(AAT_JTI_FILE, JSON.stringify({ jti, exp, at: cstNow() }) + '\n');
   } catch (e) {
     _jtiWriteFailures++;
     _jtiLastWriteError = e.message;

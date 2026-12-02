@@ -6,6 +6,7 @@
 const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -60,7 +61,7 @@ class AuditLogger {
     }
 
     const auditEntry = {
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       timestamp_ms: Date.now(),
       command_id: entry.command_id,
       sender: entry.sender,

@@ -14,6 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const OUT = path.resolve(__dirname, '..', 'reserved-names.json');
 
@@ -117,7 +118,7 @@ function get(port, p) {
   }
 
   const out = {
-    generated_at: new Date().toISOString(),
+    generated_at: cstNow(),
     sources: {
       a2a_registry_3099: fromA2A.length,
       forum_3500: fromForum.length,

@@ -14,6 +14,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================
 // 任务状态枚举 (TaskState)
@@ -133,7 +134,7 @@ function createTaskStatus(state, message) {
   if (message) status.message = message;
   // 所有终止状态都加时间戳 (修复: 补上 REJECTED)
   if (TERMINAL_STATES.has(state)) {
-    status.timestamp = new Date().toISOString();
+    status.timestamp = cstNow();
   }
   return status;
 }
@@ -142,7 +143,7 @@ function createTaskStatus(state, message) {
  * 创建 Task（任务）
  */
 function createTask(options = {}) {
-  const now = new Date().toISOString();
+  const now = cstNow();
   return {
     id: options.id || generateId('task'),
     contextId: options.contextId || generateId('ctx'),
@@ -163,7 +164,15 @@ function createTask(options = {}) {
 class TaskStore {
   constructor(options = {}) {
     this.tasks = new Map();
-    this.persistencePath = options.persistencePath || path.join(process.env.A2A_DATA_DIR || '/tmp', 'a2a-task-store.json');
+    // [F-07 / 2026-12-02] 默认落 data/，不再默认 /tmp：
+    //   /tmp 在很多容器里是 tmpfs —— 重启即丢任务历史，而且此前丢了也没人知道。
+    //   要用 /tmp 必须显式设 A2A_TASK_STORE_DIR=/tmp（保留旧行为的可退路）。
+    this.persistencePath = options.persistencePath
+      || path.join(process.env.A2A_TASK_STORE_DIR || process.env.A2A_DATA_DIR || path.join(__dirname, 'data'), 'a2a-task-store.json');
+    // [F-07] 写盘失败计数 + 最后一次错误：静默失败必须变成可查字段
+    this.saveFailures = 0;
+    this.lastSaveError = null;
+    this.lastSaveOkAt = null;
     this.maxTasks    = options.maxTasks    || 10000;
     this.taskTTL     = options.taskTTL     || 7 * 24 * 60 * 60 * 1000;
     this.pageSize    = options.pageSize    || 20;
@@ -263,7 +272,7 @@ class TaskStore {
       return { error: 'TaskNotCancelableError', code: -32002 };
     }
     task.status = createTaskStatus(newState, message);
-    task.updatedAt = new Date().toISOString();
+    task.updatedAt = cstNow();
     this._markDirty();
     return { task: this._cloneTask(task) };
   }
@@ -273,7 +282,7 @@ class TaskStore {
     if (!task) return { error: 'TaskNotFoundError', code: -32001 };
     if (!task.artifacts) task.artifacts = [];
     task.artifacts.push(artifact);
-    task.updatedAt = new Date().toISOString();
+    task.updatedAt = cstNow();
     this._markDirty();
     return { task: this._cloneTask(task) };
   }
@@ -283,7 +292,7 @@ class TaskStore {
     if (!task) return false;
     if (!task.history) task.history = [];
     task.history.push(message);
-    task.updatedAt = new Date().toISOString();
+    task.updatedAt = cstNow();
     this._markDirty();
     return true;
   }
@@ -326,7 +335,7 @@ class TaskStore {
       return { error: 'TaskNotCancelableError', code: -32002 };
     }
     task.status = createTaskStatus(TASK_STATE.CANCELED, reason || 'Cancelled by user');
-    task.updatedAt = new Date().toISOString();
+    task.updatedAt = cstNow();
     this._markDirty();
     return { task: this._cloneTask(task) };
   }
@@ -365,6 +374,14 @@ class TaskStore {
       total,
       byState,
       terminalTasks: Array.from(this.tasks.values()).filter(t => TERMINAL_STATES.has(t.status.state)).length,
+      // [F-07] 持久化健康度：外部可机械核对，不再靠"没报错=没问题"
+      persistence: {
+        path: this.persistencePath,
+        saveFailures: this.saveFailures,
+        lastSaveError: this.lastSaveError,
+        lastSaveOkAt: this.lastSaveOkAt,
+        ok: this.saveFailures === 0,
+      },
     };
   }
 
@@ -410,11 +427,21 @@ class TaskStore {
       const tmp = this.persistencePath + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify({
         tasks: Array.from(this.tasks.values()),
-        savedAt: new Date().toISOString(),
+        savedAt: cstNow(),
       }, null, 2));
       fs.renameSync(tmp, this.persistencePath);
+      this.lastSaveOkAt = cstNow();
+      return true;
     } catch (e) {
-      // 静默失败
+      // [F-07 / 2026-12-02] 原来这里是空的 catch{} —— 磁盘满/权限/序列化失败时
+      //   任务状态全丢且**无任何痕迹**。判据：失败必须计数、必须可见（getStats 暴露）、
+      //   必须至少打印一次（限流，避免刷屏）。
+      this.saveFailures++;
+      this.lastSaveError = `${e.code || 'ERR'} ${e.message}`.slice(0, 200);
+      if (this.saveFailures === 1 || this.saveFailures % 20 === 0) {
+        console.error(`[TaskStore] ⚠️ 持久化写盘失败（累计 ${this.saveFailures} 次）→ 任务状态只在内存，重启即丢：${this.lastSaveError} path=${this.persistencePath}`);
+      }
+      return false;
     }
   }
 }

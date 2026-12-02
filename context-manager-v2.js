@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 上下文存储目录
 const CONTEXT_DIR = process.env.A2A_CONTEXT_DIR || './a2a-contexts';
@@ -120,8 +121,8 @@ class ContextManager {
       } else {
         this.contexts.set(threadId, {
           thread_id: threadId,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
+          created_at: cstNow(),
+          updated_at: cstNow(),
           participants: [],
           messages: [],
           summary: null,
@@ -151,13 +152,13 @@ class ContextManager {
       parent_id: parentId,
       role: message.role || 'user',
       sender: message.sender || '未知',
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       content: message.content || '',
       truncated: false
     };
 
     context.messages.push(msgRecord);
-    context.updated_at = new Date().toISOString();
+    context.updated_at = cstNow();
 
     // 更新参与者
     if (message.sender && !context.participants.includes(message.sender)) {
@@ -216,7 +217,7 @@ ${context.messages.map(m => `[${m.sender}]: ${m.content}`).join('\n')}`;
       const response = await llmClient(prompt);
       
       context.summary = response;
-      context.updated_at = new Date().toISOString();
+      context.updated_at = cstNow();
       this.saveContext(threadId, context);
       
       return response;
@@ -249,7 +250,7 @@ ${context.messages.map(m => `[${m.sender}]: ${m.content}`).join('\n')}`;
     
     context.key_decisions.push({
       decision,
-      timestamp: new Date().toISOString()
+      timestamp: cstNow()
     });
     
     this.saveContext(threadId, context);
@@ -267,7 +268,7 @@ ${context.messages.map(m => `[${m.sender}]: ${m.content}`).join('\n')}`;
     
     context.open_questions.push({
       question,
-      timestamp: new Date().toISOString()
+      timestamp: cstNow()
     });
     
     this.saveContext(threadId, context);

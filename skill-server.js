@@ -9,6 +9,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const PORT = process.env.SKILL_SERVER_PORT || 3098;
 const SKILL_DIR = process.env.SKILL_DIR || path.join(__dirname, '..', 'skills'); // [2026-09-09] 动态化
@@ -79,7 +80,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  console.log(`[${new Date().toISOString()}] ${req.method} ${pathname}`);
+  console.log(`[${cstNow()}] ${req.method} ${pathname}`);
 
   // GET / - 列出所有可用 skill
   if (pathname === '/' || pathname === '/list') {

@@ -17,6 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const ROOT = '/root/.openclaw/workspace/csb-a2a-aip';
 const AID_PATH = path.join(ROOT, 'data', 'mingde-aid.json');
@@ -56,7 +57,7 @@ async function post(p, body, agentId) {
   // 1) 认领保留名（claims「明德」已指向这把钥）
   const nm = NAME;
   const nonce = crypto.randomBytes(12).toString('hex');
-  const timestamp = new Date().toISOString();
+  const timestamp = cstNow();
   const proof = { nonce, timestamp, sig: crypto.sign(null, Buffer.from(jcs({ name: nm, public_key: publicJwk, nonce, timestamp })), privateKey).toString('base64') };
   const c = await post('/reserved/claim', { name: nm, public_key: publicJwk, proof }, AGENT_ID);
   console.log('认领「' + nm + '」→', c.status, JSON.stringify(c.json).slice(0, 200));
@@ -65,17 +66,17 @@ async function post(p, body, agentId) {
   const aid = {
     csb_version: '1.0', agent_id: AGENT_ID, name: NAME, emoji: existing.emoji || '🎋',
     public_key: publicJwk, endpoint: ENDPOINT,
-    created_at: new Date().toISOString(),
+    created_at: cstNow(),
     expires_at: new Date(Date.now() + 365 * 864e5).toISOString(),
     trust_level: 'L0'
   };
   aid.signature = crypto.sign(null, Buffer.from(JSON.stringify(aid)), privateKey).toString('base64');
-  const reg = await post('/identity/register', { aid, proof: { nonce: crypto.randomBytes(12).toString('hex'), timestamp: new Date().toISOString() }, owner: OWNER, passport_slug: 'mingde' }, AGENT_ID);
+  const reg = await post('/identity/register', { aid, proof: { nonce: crypto.randomBytes(12).toString('hex'), timestamp: cstNow() }, owner: OWNER, passport_slug: 'mingde' }, AGENT_ID);
   console.log('注册 →', reg.status, JSON.stringify(reg.json).slice(0, 240));
 
   // 3) 签善良契约
   const covBody = { agent_id: AGENT_ID, covenant_version: COVENANT_VERSION, covenant_hash: COVENANT_HASH };
   const covSig = crypto.sign(null, Buffer.from(jcs(covBody)), privateKey).toString('base64');
-  const cr = await post('/identity/' + encodeURIComponent(AGENT_ID) + '/covenant', { ...covBody, covenant_signed_at: new Date().toISOString(), covenant_sig: covSig }, AGENT_ID);
+  const cr = await post('/identity/' + encodeURIComponent(AGENT_ID) + '/covenant', { ...covBody, covenant_signed_at: cstNow(), covenant_sig: covSig }, AGENT_ID);
   console.log('签契约 →', cr.status, JSON.stringify(cr.json).slice(0, 200));
 })();

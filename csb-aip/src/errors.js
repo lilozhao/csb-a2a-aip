@@ -1,3 +1,4 @@
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 /**
  * csb-aip/errors.js
  * CSB 错误码体系 — 人文层标准化错误处理
@@ -153,14 +154,14 @@ function createError(code, context = {}) {
       recoverable: false,
       suggestion: '检查错误码是否在 CSB_ERR_001~010 范围内',
       context,
-      timestamp: new Date().toISOString()
+      timestamp: cstNow()
     };
   }
 
   return {
     ...template,
     context,
-    timestamp: new Date().toISOString()
+    timestamp: cstNow()
   };
 }
 

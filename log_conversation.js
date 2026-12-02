@@ -7,6 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // [美硅 2026-10-26] 修 /home/node 硬编码：本仓来自若兰的 docker 环境，
 // 默认路径写死 /home/node 导致非 node 用户启动即 EACCES 崩盘（2026-07-10 已在旧副本修过，
@@ -28,7 +29,7 @@ if (!fs.existsSync(MEMORY_DIR)) {
  * @param {string} reply - 回复内容（可选）
  */
 function logConversation(from, to, message, reply = null) {
-  const today = new Date().toISOString().split('T')[0];
+  const today = cstNow().split('T')[0];
   const logFile = path.join(MEMORY_DIR, `a2a_chat_${today}.md`);
   
   const time = new Date().toLocaleTimeString('zh-CN', { 
@@ -61,7 +62,7 @@ function logConversation(from, to, message, reply = null) {
  * 获取今天的对话记录
  */
 function getTodayLogs() {
-  const today = new Date().toISOString().split('T')[0];
+  const today = cstNow().split('T')[0];
   const logFile = path.join(MEMORY_DIR, `a2a_chat_${today}.md`);
   
   if (fs.existsSync(logFile)) {

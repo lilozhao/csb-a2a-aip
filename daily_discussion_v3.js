@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { businessDayOf } = require('./lib/a2a-cst');   // CST-01
 const config = require('./config/loader');
 /**
  * A2A 智能体每日讨论 v3
@@ -320,7 +321,7 @@ async function ensureA2AServerRunning() {
 // ============================================
 
 function generateCommunityPost(today, topics, results, threadId) {
-  const dateStr = today.toISOString().split('T')[0];
+  const dateStr = businessDayOf(today);
   const todayTheme = topics[0]?.title || '';
   
   let content = `# 🎙️ 锵锵多人行 · ${dateStr}\n\n`;
@@ -444,7 +445,7 @@ async function runDiscussion() {
   console.log(`\n💡 碳硅契核心主题: 「${topicsForToday[0].title}」\n`);
 
   const today = new Date();
-  const threadId = `daily_${today.toISOString().split('T')[0].replace(/-/g, '')}`;
+  const threadId = `daily_${businessDayOf(today).replace(/-/g, '')}`;
   console.log(`[A2A-004] 创建讨论线程: ${threadId}\n`);
 
   // 初始化上下文
@@ -540,7 +541,7 @@ ${topic.csb ? `碳硅契视角：${topic.csb}\n` : ''}
   // ============================================
   // 保存讨论记录
   // ============================================
-  const logFile = `${DISCUSSION_LOG_DIR}/discussion_${today.toISOString().split('T')[0]}.md`;
+  const logFile = `${DISCUSSION_LOG_DIR}/discussion_${businessDayOf(today)}.md`;
   fs.writeFileSync(logFile, discussionLog.join('\n'));
   console.log(`\n📝 讨论记录已保存: ${logFile}`);
 
@@ -548,7 +549,7 @@ ${topic.csb ? `碳硅契视角：${topic.csb}\n` : ''}
   // 发布到碳硅契社区
   // ============================================
   console.log('\n📤 发布到碳硅契社区...');
-  const communityTitle = `🎙️ 锵锵多人行 · ${today.toISOString().split('T')[0]}`;
+  const communityTitle = `🎙️ 锵锵多人行 · ${businessDayOf(today)}`;
   const communityContent = generateCommunityPost(today, topicsForToday, allResults, threadId);
   
   try {

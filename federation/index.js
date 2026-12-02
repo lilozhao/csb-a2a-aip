@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 /**
  * CSB-Federation · 联邦协作模块（草案）
  * 
@@ -51,8 +52,8 @@ function create(opts) {
     conflict_resolution: opts.conflictRes || 'consensus_vote',
     timeout_minutes: opts.timeoutMin || 30,
     auto_disband: opts.autoDisband !== false,
-    created_at: new Date().toISOString(),
-    last_activity: new Date().toISOString(),
+    created_at: cstNow(),
+    last_activity: cstNow(),
     task_count: 0,
     conflict_count: 0,
     logs: [],
@@ -98,9 +99,9 @@ function log(fedId, agent, action) {
   fed.logs.push({
     agent,
     action,
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
   });
-  fed.last_activity = new Date().toISOString();
+  fed.last_activity = cstNow();
   fed.task_count++;
   return true;
 }
@@ -123,7 +124,7 @@ function conflict(fedId, between, detail, resolvedBy) {
     between,
     detail,
     resolved_by: resolvedBy || 'auto',
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
   });
   return true;
 }
@@ -138,7 +139,7 @@ function suspend(fedId, reason) {
   const fed = federations.find(f => f.id === fedId);
   if (!fed) return false;
   fed.state = FED_STATES.SUSPENDED;
-  fed.logs.push({ type: 'suspend', reason, timestamp: new Date().toISOString() });
+  fed.logs.push({ type: 'suspend', reason, timestamp: cstNow() });
   return true;
 }
 
@@ -154,7 +155,7 @@ function disband(fedId, reason) {
 
   const fed = federations[idx];
   fed.state = FED_STATES.DISBANDED;
-  fed.disbanded_at = new Date().toISOString();
+  fed.disbanded_at = cstNow();
   fed.disband_reason = reason || '任务完成';
 
   return {

@@ -19,6 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const SCHEME = 'human://';
 const uriOf = (handle) => SCHEME + handle;
@@ -31,7 +32,7 @@ function createHumanStore({ dataDir, log = () => {}, nameKey, checkReserved }) {
     try { const j = JSON.parse(fs.readFileSync(FILE, 'utf8')); if (!j.humans) j.humans = {}; return j; }
     catch (e) { log('WARN', 'humans 读取失败：', e.message); return { updated_at: null, humans: {} }; }
   };
-  const save = (db) => { db.updated_at = new Date().toISOString(); fs.writeFileSync(FILE, JSON.stringify(db, null, 2)); return db; };
+  const save = (db) => { db.updated_at = cstNow(); fs.writeFileSync(FILE, JSON.stringify(db, null, 2)); return db; };
 
   const get = (handleOrUri) => load().humans[nameKey(handleOf(handleOrUri))] || null;
   const list = () => Object.values(load().humans);
@@ -65,7 +66,7 @@ function createHumanStore({ dataDir, log = () => {}, nameKey, checkReserved }) {
       covenant: covenant || null,   // 可选：善良契约
       status: 'active',             // 治理：active / suspended / blocked
       declared_only: true,          // H2 下：登记即声明，非证明
-      created_at: new Date().toISOString(),
+      created_at: cstNow(),
       note: note || null
     };
     db.humans[key] = rec;

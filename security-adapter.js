@@ -1,3 +1,4 @@
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 /**
  * security-adapter.js — CSB-Security 集成适配层（Phase 1: 等价替换）
  *
@@ -76,7 +77,7 @@ class CompatAuditLogger {
 
   record(event) {
     const entry = {
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       event_type: event.event || 'request',
       caller_id: event.agent || 'unknown',
       callee_id: 'self',
@@ -209,8 +210,29 @@ function createAnomalyDetector(options = {}) {
   return detector;
 }
 
+/**
+ * [F-09 / 2026-12-02] 安全能力状态（给 /health 用）
+ *
+ * 为什么需要：csb-security 缺失时，握手端点整段不挂载、异常检测返回 null，
+ * 但 /health 里一个字都没有 —— 能力消失，监控看不见。这个函数只报事实，不装"正常"。
+ */
+let _runtime = { handshakeMounted: false, anomalyEnabled: false };
+function markHandshakeMounted(v) { _runtime.handshakeMounted = !!v; }
+function markAnomalyEnabled(v) { _runtime.anomalyEnabled = !!v; }
+function getSecurityStatus() {
+  return {
+    source,
+    handshakeMounted: _runtime.handshakeMounted,
+    anomalyEnabled: _runtime.anomalyEnabled,
+    ok: source === 'csb-security' && _runtime.handshakeMounted,
+  };
+}
+
 module.exports = {
   source,
+  getSecurityStatus,
+  markHandshakeMounted,
+  markAnomalyEnabled,
   TrustLevelManager,
   E2EEncryption,
   RateLimiter,

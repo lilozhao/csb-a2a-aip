@@ -19,6 +19,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================
 // 提示注入特征库（正则模式）
@@ -298,7 +299,7 @@ function sanitize(messageText, senderInfo = {}) {
  */
 function logBlockedMessage(messageText, senderInfo, matches) {
   const logEntry = {
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     event: 'message_blocked',
     sender: senderInfo.name || 'unknown',
     senderUrl: senderInfo.url || 'unknown',
