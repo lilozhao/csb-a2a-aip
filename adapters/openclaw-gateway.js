@@ -30,6 +30,8 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 
+const { warmReject, CODES } = require('../warm-reject');
+
 const GATEWAY_URL_ENV = process.env.A2A_GATEWAY_URL || '';
 
 /** 解析 gateway 地址（优先 A2A_GATEWAY_URL 解析端口，兼容各试点不同端口） */
@@ -163,6 +165,17 @@ async function injectIsolated(envelope, taskId, opts = {}) {
   const resolved = policy.resolveIsolated(envelope, { safeRoots: SAFE_CWD_ROOTS });
 
   if (!resolved.ok) {
+    // 温暖拒绝（协议 §2.1）：拒绝不说「为什么/怎么才行」，会让对方只能猜。
+    // 审计仍以 policy.auditDecision 为主；这里的 warmReject 负责给调用方一个
+    // 可执行出口（next_step），审计号可通过 request_id=taskId 回查关联。
+    const warm = warmReject({
+      code: CODES.SANDBOX_RESTRICTION,
+      reason: `isolated 执行形态不在允许范围：${resolved.reason}`,
+      next_step: '改用 {op:"write",path,content} 或「单可执行 + 字面量 argv」形态重发；shell 拼接（&& ; | $ 等）不被接受',
+      agent: (envelope && envelope.delegator) || 'unknown',
+      action: 'delegate.execute',
+      request_id: taskId || null,
+    });
     policy.auditDecision({
       channel: 'isolated', approvalId, decision: 'deny', code: resolved.reason,
       sender: (envelope && envelope.delegator) || null, taskId,
@@ -171,8 +184,11 @@ async function injectIsolated(envelope, taskId, opts = {}) {
     console.log(`[INJECT-EXEC] taskId=${taskId} REJECTED ${resolved.reason} ${resolved.detail || ''}`);
     return {
       ok: false, refused: true, approvalId,
-      error: `isolated 注入拒绝：${resolved.reason}`,
+      error: warm.reason,
       detail: '执行形态只接受 {op:"write",path,content} 或「单可执行 + 字面量参数」；不接受 shell 拼接',
+      next_step: warm.next_step,
+      audit_id: warm.audit_id,
+      warm,
       durationMs: Date.now() - t0,
     };
   }
