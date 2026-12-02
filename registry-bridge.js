@@ -16,6 +16,7 @@ const http = require('http');
 const path = require('path');
 const https = require('https');
 const fs = require('fs');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ===== 配置 =====
 const CONFIG = {
@@ -227,7 +228,7 @@ async function bidirectional(localUrl, publicUrl) {
   console.log('═══════════════════════════════════');
   console.log('  🌉 A2A 注册表桥接 v2');
   console.log('═══════════════════════════════════');
-  console.log(`⏰ ${new Date().toISOString()}`);
+  console.log(`⏰ ${cstNow()}`);
   console.log(`📉 已知不可达主机: ${unreachableHosts.size} 个`);
   
   // 本地 → 公网（过滤内网，只同步公网可达的）

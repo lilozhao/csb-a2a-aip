@@ -28,6 +28,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================
 // [W-10 / 2026-09-21] 终态回写失败的可观测性
@@ -105,7 +106,7 @@ function buildReceipt(envelope, opts) {
       summary: opts.summary || '',
       artifactRef: opts.artifactRef || null,   // 产出物引用（文件/帖/任务）
       reason: opts.reason || null,             // failed 必带
-      completedAt: new Date().toISOString(),
+      completedAt: cstNow(),
     },
   };
   return receipt;

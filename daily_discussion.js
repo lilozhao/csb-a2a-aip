@@ -16,6 +16,7 @@ const path = require('path');
 // 加载新模块
 const { sendMessageWithContext, storeOfflineMessage } = require('./client-v2.js');
 const { ContextManager, generateThreadId } = require('./context-manager-v2.js');
+const { cstNow, businessDayOf } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // LLM API 配置
 // 🔒 凭据一律走环境变量（2026-09-23 W-4 卫生债整改：移除硬编码 Key，历史遗留字符串另行处理）
@@ -100,7 +101,7 @@ function loadTopics() {
   
   if (fs.existsSync(TOPICS_FILE)) {
     const data = JSON.parse(fs.readFileSync(TOPICS_FILE, 'utf-8'));
-    const today = new Date().toISOString().split('T')[0];
+    const today = cstNow().split('T')[0];
     
     if (data.topics.length === 0 || (data.lastUpdate && needsRefresh(data.lastUpdate, data.topics.length))) {
       console.log('📝 话题已用完，生成新话题...');
@@ -118,7 +119,7 @@ function loadTopics() {
     const topics = generateNewTopics();
     fs.writeFileSync(TOPICS_FILE, JSON.stringify({
       topics: topics,
-      lastUpdate: new Date().toISOString().split('T')[0],
+      lastUpdate: cstNow().split('T')[0],
       usedCount: 0
     }, null, 2));
     return topics;
@@ -298,7 +299,7 @@ async function runDiscussion() {
   // A2A-004: 为今日讨论创建 thread_id
   // ============================================
   const today = new Date();
-  const threadId = `daily_${today.toISOString().split('T')[0].replace(/-/g, '')}`;
+  const threadId = `daily_${businessDayOf(today).replace(/-/g, '')}`;
   console.log(`[A2A-004] 创建讨论线程: ${threadId}\n`);
 
   // 初始化上下文
@@ -423,7 +424,7 @@ ${topic.description}
   // ============================================
   // 保存讨论记录
   // ============================================
-  const logFileName = `/home/node/.openclaw/workspace/memory/a2a_discussion_${today.toISOString().split('T')[0]}.md`;
+  const logFileName = `/home/node/.openclaw/workspace/memory/a2a_discussion_${businessDayOf(today)}.md`;
   const fs = require('fs');
   fs.writeFileSync(logFileName, discussionLog.join('\n'));
   console.log(`\n📝 讨论记录已保存: ${logFileName}`);

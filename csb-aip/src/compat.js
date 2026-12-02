@@ -11,6 +11,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const AUDIT_DIR = path.join(__dirname, '..', 'audit');
 
@@ -45,7 +46,7 @@ function runCheck(checkItem, context = {}) {
     level: checkItem.level,
     pass: null,
     evidence: '待人工检查',
-    timestamp: new Date().toISOString()
+    timestamp: cstNow()
   };
 
   // v0.6: 自动化检查
@@ -177,7 +178,7 @@ function runSelfCheck(version = 'unknown', context = {}) {
 
   return {
     version,
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     results,
     summary: {
       total: results.length,
@@ -244,7 +245,7 @@ function saveReport(report, version) {
   if (!fs.existsSync(AUDIT_DIR)) {
     fs.mkdirSync(AUDIT_DIR, { recursive: true });
   }
-  const date = new Date().toISOString().split('T')[0];
+  const date = cstNow().split('T')[0];
   const filename = `self-check-v${version}-${date}.md`;
   const filepath = path.join(AUDIT_DIR, filename);
   fs.writeFileSync(filepath, report);

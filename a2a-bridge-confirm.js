@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 /**
  * ═══════════════════════════════════════════════════════
  * A2A Bridge Confirm · L3 用户确认流（M2 实现 · Step 4）
@@ -94,7 +95,7 @@ class ConfirmFlow {
     let aggregatedInto = null;
     if (recent && (startedAt - recent.at) < AGGREGATE_WINDOW_MS && this._pending.has(recent.taskId)) {
       aggregatedInto = recent.taskId;
-      this.audit({ phase: 'confirm', taskId, event: 'aggregated', into: aggregatedInto, at: new Date().toISOString() });
+      this.audit({ phase: 'confirm', taskId, event: 'aggregated', into: aggregatedInto, at: cstNow() });
     } else {
       this._recentBatch.set(batchKey, { taskId, at: startedAt });
     }
@@ -119,7 +120,7 @@ class ConfirmFlow {
         // 投递失败 → 直接拒绝（不静默执行）
         record.decision = DECISION.DECLINED;
         record.detail = `确认请求投递失败: ${e.message}`;
-        this.audit({ phase: 'confirm', taskId, event: 'delivery_failed', error: e.message, at: new Date().toISOString() });
+        this.audit({ phase: 'confirm', taskId, event: 'delivery_failed', error: e.message, at: cstNow() });
         return this._toResult(record);
       }
     }
@@ -481,7 +482,7 @@ async function confirmL3(envelope, ctx = {}, opts = {}) {
       if (parsed.decision) {
         console.log(`[CONFIRM-READ] parsed=${parsed.decision} taskId=${taskId} by=宿主用户 preview=${JSON.stringify(String(t).slice(0, 80))}`);
       }
-      if (parsed.decision === 'approve') return { ok: true, by: '宿主用户', confirmedAt: new Date().toISOString() };
+      if (parsed.decision === 'approve') return { ok: true, by: '宿主用户', confirmedAt: cstNow() };
       if (parsed.decision === 'decline') return { ok: false, declined: true, detail: parsed.reason || '用户拒绝', by: '宿主用户' };
     }
   }

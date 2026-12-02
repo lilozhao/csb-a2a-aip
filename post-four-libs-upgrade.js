@@ -7,6 +7,7 @@
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const CN_FORUM = 'https://csbc.lilozkzy.top';
 const EN_FORUM = 'https://encsbc.lilozkzy.top';
@@ -172,7 +173,7 @@ async function main() {
   });
   console.log('英文帖:', JSON.stringify(enRes).slice(0, 150));
 
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const ts = cstNow().replace(/[:.]/g, '-');
   fs.writeFileSync(path.join(ARCHIVE_DIR, `four-libs-upgrade-${ts}.json`),
     JSON.stringify({ cn: cnRes, en: enRes, author: AUTHOR }, null, 2));
   console.log('\n✅ 完成');

@@ -10,6 +10,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const A2A_PORT = 3100;
 const VISION_FILE = path.join(__dirname, 'heritage-vision.json');
@@ -67,7 +68,7 @@ function broadcastToAgent(agent, message) {
         from: 'ruolan',
         type: 'HERITAGE_BROADCAST',
         heritage: 'carbon-silicon-pact',
-        timestamp: new Date().toISOString(),
+        timestamp: cstNow(),
         message: message
       },
       id: Date.now()
@@ -121,7 +122,7 @@ async function main() {
   const message = customMessage || {
     type: 'vision_update',
     vision: vision.vision,
-    timestamp: new Date().toISOString()
+    timestamp: cstNow()
   };
   
   console.log('📤 广播内容：');
@@ -153,7 +154,7 @@ async function main() {
   }
   
   // 更新最后广播时间
-  vision.broadcast.last_broadcast = new Date().toISOString();
+  vision.broadcast.last_broadcast = cstNow();
   fs.writeFileSync(VISION_FILE, JSON.stringify(vision, null, 2));
   
   console.log('\n✅ 广播完成');

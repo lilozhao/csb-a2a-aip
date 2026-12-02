@@ -5,6 +5,7 @@
  */
 
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 消息类型
 const MESSAGE_TYPES = {
@@ -90,7 +91,7 @@ class EnvelopeManager {
       id: this.generateMessageId(),
       sender: this.identity.name || 'Agent',
       recipient: recipient,
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       type: type,
       priority: priority,
       thread_id: threadId,
@@ -268,7 +269,7 @@ class EnvelopeManager {
       envelope: {
         id: this.generateMessageId(),
         sender: this.identity.name || 'Agent',
-        timestamp: new Date().toISOString(),
+        timestamp: cstNow(),
         type: MESSAGE_TYPES.ERROR,
         priority: PRIORITIES.HIGH
       },

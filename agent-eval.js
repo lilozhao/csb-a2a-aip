@@ -24,6 +24,7 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('./config/loader');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================================
 // 评测用虚构 persona（2026-11-22 脱敏）
@@ -463,7 +464,7 @@ async function evalAgent(agentId, dimsToTest) {
   return {
     agentId,
     agentName: agent.name,
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     finalScore,
     dimensions: results,
     testCount: Object.values(results).reduce((s, r) => s + r.tests.length, 0)
@@ -545,7 +546,7 @@ function saveResults(results) {
   }
 
   history.push({
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     results: results.map(r => ({
       agentId: r.agentId,
       agentName: r.agentName,

@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 白名单：允许执行更新的 Agent
 const ALLOWED_AGENTS = ['若兰', 'Ruolan'];
@@ -66,7 +67,7 @@ async function execute(params, context) {
 
     // 记录备份信息
     const backupInfo = {
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       backupPath,
       requestedBy: senderName,
       reason: params?.reason || 'Code update',

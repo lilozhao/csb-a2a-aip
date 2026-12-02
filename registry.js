@@ -8,6 +8,7 @@ const config = require('./config/loader');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01：所有落盘/对外时间一律 CST
 const crypto = require('crypto');
 const { sendWarmReject, CODES } = require('./warm-reject');
 
@@ -75,7 +76,7 @@ function writeJsonAtomic(file, data, label) {
 }
 
 function saveRegistry(registry) {
-  registry.updatedAt = new Date().toISOString();
+  registry.updatedAt = cstNow();
   writeJsonAtomic(REGISTRY_FILE, registry, 'registry');
 }
 
@@ -116,7 +117,7 @@ function loadSkillUpgrade() {
 }
 
 function saveSkillUpgrade(data) {
-  data.updatedAt = new Date().toISOString();
+  data.updatedAt = cstNow();
   writeJsonAtomic(SKILL_UPGRADE_FILE, data, 'skill-upgrade');
 }
 
@@ -130,7 +131,7 @@ function registerSkillVersion(skillName, version, info) {
   
   data.skills[skillName].versions[version] = {
     version,
-    releasedAt: new Date().toISOString(),
+    releasedAt: cstNow(),
     description: info.description || '',
     changelog: info.changelog || '',
     downloadUrl: `${SKILL_SERVER_URL}/download/${skillName}/${version}`,
@@ -199,7 +200,7 @@ function loadMessageQueue() {
 }
 
 function saveMessageQueue(queue) {
-  queue.updatedAt = new Date().toISOString();
+  queue.updatedAt = cstNow();
   writeJsonAtomic(MESSAGE_QUEUE_FILE, queue, 'message-queue');
 }
 
@@ -231,7 +232,7 @@ function storeMessage(recipient, message, sender) {
     status: 'pending',      // pending / delivered / dead_letter
     retryCount: 0,
     lastRetryAt: null,
-    createdAt: new Date().toISOString(),
+    createdAt: cstNow(),
     deliveredAt: null,
     ackedAt: null
   };
@@ -260,7 +261,7 @@ function markDelivered(messageId) {
   
   if (msg) {
     msg.status = 'delivered';
-    msg.deliveredAt = new Date().toISOString();
+    msg.deliveredAt = cstNow();
     saveMessageQueue(queue);
     console.log(`[消息队列] 消息已投递: ${messageId}`);
     return true;
@@ -275,7 +276,7 @@ function acknowledgeMessage(messageId) {
   
   if (msg) {
     msg.status = 'acked';
-    msg.ackedAt = new Date().toISOString();
+    msg.ackedAt = cstNow();
     saveMessageQueue(queue);
     console.log(`[消息队列] 消息已确认: ${messageId}`);
     return true;
@@ -290,7 +291,7 @@ function incrementRetry(messageId) {
   
   if (msg) {
     msg.retryCount++;
-    msg.lastRetryAt = new Date().toISOString();
+    msg.lastRetryAt = cstNow();
     
     if (msg.retryCount >= MAX_RETRY) {
       msg.status = 'dead_letter';
@@ -328,7 +329,25 @@ app.use(express.json());
 //   REGISTRY_WRITE_AUTH=enforce 真拒，403 + remediation
 //   REGISTRY_WRITE_AUTH=off     完全关闭（仅回滚用）
 // 判据诚实：shadow 不算修好，只是「先测量再收紧」的第一步。
-const WRITE_AUTH_MODE = String(process.env.REGISTRY_WRITE_AUTH || 'shadow').toLowerCase();
+// [F-05 / 2026-12-02] 默认从 shadow 改为 **enforce**（评审 P1）。
+//   原默认 = 能打到 3099 的人可改任意 Agent 的 host/port、删条目、发"新技能"，
+//   改动只记一行 shadow 日志，且日志里没有调用者身份。
+//   但 enforce 在未配 REGISTRY_ADMIN_TOKEN 时 adminTokenOk 恒 false → 会 403 一切写入，
+//   这对正在心跳的邻居是硬中断。所以二段式：
+//     · 未配 token → 心跳/注册仍然放行（它们走的是 /heartbeat、同名 /register，
+//       没有跨身份破坏力），而**改址/删除/发技能**一律 403（见 STRICT_WRITE_ROUTES）
+//     · 配了 token → enforce 全量生效
+//   /health 暴露 registryWriteAuth 三态，让"收紧没生效"这件事可见。
+const WRITE_AUTH_MODE = String(process.env.REGISTRY_WRITE_AUTH || 'enforce').toLowerCase();
+
+/** 当前写鉴权状态（给 /health 用，可机械核对） */
+function writeAuthStatus() {
+  const hasToken = !!process.env.REGISTRY_ADMIN_TOKEN;
+  if (WRITE_AUTH_MODE === 'off') return { mode: 'off', hasToken, state: 'off' };
+  if (WRITE_AUTH_MODE === 'shadow') return { mode: 'shadow', hasToken, state: 'shadow' };
+  if (!hasToken) return { mode: 'enforce', hasToken: false, state: 'degraded' };
+  return { mode: 'enforce', hasToken: true, state: 'ok' };
+}
 
 function adminTokenOk(req) {
   const want = process.env.REGISTRY_ADMIN_TOKEN;
@@ -452,8 +471,8 @@ app.post('/register', (req, res) => {
     memory_topics: (Array.isArray(memory_topics) ? memory_topics : []).slice(0, 50),
     url,
     agentCard,
-    lastHeartbeat: new Date().toISOString(),
-    registeredAt: existingIndex >= 0 ? registry.agents[existingIndex].registeredAt : new Date().toISOString()
+    lastHeartbeat: cstNow(),
+    registeredAt: existingIndex >= 0 ? registry.agents[existingIndex].registeredAt : cstNow()
   };
 
   // 检查 memory_topics → 自动更新词库
@@ -522,7 +541,7 @@ app.post('/heartbeat', (req, res) => {
     return res.status(404).json({ error: '智能体未注册' });
   }
 
-  agent.lastHeartbeat = new Date().toISOString();
+  agent.lastHeartbeat = cstNow();
   if (version) agent.version = version;
   if (platform) agent.platform = platform;
 
@@ -553,7 +572,7 @@ app.post('/heartbeat', (req, res) => {
       if (wantPort !== null && Number.isFinite(wantPort)) agent.port = wantPort;
       agent.url = (agent.port && agent.port > 0) ? `http://${agent.host}:${agent.port}` : `http://${agent.host}`;
       agent.agentCard = (agent.port && agent.port > 0) ? `http://${agent.host}:${agent.port}/.well-known/agent.json` : null;
-      agent.addressCorrectedAt = new Date().toISOString();
+      agent.addressCorrectedAt = cstNow();
       agent.addressHistory = (agent.addressHistory || []).concat([{ ...from, correctedAt: agent.addressCorrectedAt }]).slice(-10);
       addressDrift = {
         action: 'corrected',
@@ -1058,10 +1077,10 @@ try {
     Promise.resolve(identityHandler(req, res)).then((handled) => { if (!handled) next(); }).catch(next);
   });
   global.__identityHandler = identityHandler;
-  global.__identityStatus = { mounted: true, at: new Date().toISOString() };
+  global.__identityStatus = { mounted: true, at: cstNow() };
   console.log('[IDENTITY] ✅ 阶段二身份路由已挂载（公网 register :' + PORT + '）');
 } catch (e) {
-  global.__identityStatus = { mounted: false, reason: e.message, code: e.code || null, at: new Date().toISOString() };
+  global.__identityStatus = { mounted: false, reason: e.message, code: e.code || null, at: cstNow() };
   console.warn('[IDENTITY] ⚠️ 阶段二身份路由未挂载（降级）:', e.message);
 }
 
@@ -1077,11 +1096,18 @@ app.get('/health', (req, res) => {
     const _h = (f) => _crypto.createHash('sha256').update(_fs.readFileSync(_path.join(_dir, f))).digest('hex').slice(0, 16);
     tools = { 'csb-onboard.js': _h('csb-onboard.js'), 'aat-issue.js': _h('aat-issue.js'), 'README.txt': _h('README.txt'), dir: _dir };
   } catch (e) { tools = { error: e.message }; }
+  // [F-05 / 2026-12-02] 写鉴权状态必须可见：默认 enforce 但没配 token 时是 degraded，
+  //   外部（含评审）要能机械核对，而不是靠读代码推断。
+  const writeAuth = (() => { try { return writeAuthStatus(); } catch (e) { return { mode: 'unknown', state: 'error', error: e.message }; } })();
+  const degraded = writeAuth.state === 'degraded';
   res.json({
-    ok: true, service: 'a2a-registry', port: PORT, agents: agentCount,
+    ok: !degraded,
+    service: 'a2a-registry', port: PORT, agents: agentCount,
     identity: global.__identityStatus || { mounted: null, reason: 'not_initialized' },
+    registryWriteAuth: writeAuth,
+    ...(degraded ? { status: 'degraded', degradedReason: ['registryWriteAuth: enforce 但未配 REGISTRY_ADMIN_TOKEN（改址/删除已 403，心跳/注册仍放行）'] } : {}),
     tools_sha256: tools,
-    uptime: Math.floor(process.uptime()), now: new Date().toISOString()
+    uptime: Math.floor(process.uptime()), now: cstNow()   // CST-01
   });
 });
 

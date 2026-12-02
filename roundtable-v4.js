@@ -19,6 +19,7 @@ try {
 
 // ===== 飞书配置（env → openclaw.json → .env；见 feishu-creds.js）=====
 const { resolveFeishuCreds } = require('./feishu-creds.js');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 const FEISHU = {
   ...resolveFeishuCreds(),
   groupId: process.env.FEISHU_GROUP_ID || 'oc_4427768d0798b7545d4fb07b7518e710',
@@ -116,7 +117,7 @@ function loadUsedTopics() {
 
 function saveUsedTopics(used, cycleStart, lastPicks) {
   try {
-    const payload = { used, updated: new Date().toISOString() };
+    const payload = { used, updated: cstNow() };
     // [2026-11-04 修复] 记录轮次起点，否则话题池用完后会永远重复前 3 个
     if (typeof cycleStart === 'number') payload.cycleStart = cycleStart;
     // 记录上一轮选了哪几个：回绕时用它避开「今天跟昨天同题」

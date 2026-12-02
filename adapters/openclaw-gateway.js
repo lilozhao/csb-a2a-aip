@@ -149,44 +149,67 @@ async function injectIsolated(envelope, taskId, opts = {}) {
     console.log(`[INJECT-EXEC] taskId=${taskId} timeoutMs ${rawTimeout} → 钉住上限 ${INJECT_TIMEOUT_MAX_MS}`);
   }
 
-  // 白名单：含 marker / nonce 字样 + 路径限制
-  // [P0-WL / 2026-09-14] 若兰批注指出：L3 测试命令是 `echo "<nonce>" > /tmp/<白名单文件名>`
-  //   形态（原工单 #P0 隐含支持，但逻辑隐式，未明确记载 → 后续开发者可能会加 `>` 到拒绝名单而不知道会坏 L3）。
-  //   修法：显式支持唯一允许的形态 "echo <字面量> > /tmp/<白名单文件名>"，RHS 路径 ∈ safePaths。
-  //   同时：保留旧 marker/nonce 字样 + safePaths 逻辑向后兼容。
-  const safePaths = ['/tmp/', workingDir + '/', '/home/node/.openclaw/workspace/'];
-  // 危险操作黑名单（即使满足下面三个条件也不能逃）
-  const DANGER_RE = /\b(rm\s+-rf|curl\s+|wget\s+|sudo\s+|chmod\s+|chown\s+)\b/i;
-  // 隔离 token 安全检查：不允许 `$()`（命令替换）、反引号、`;`（多语句）、追加重定向 `>>`、管道 `|`、重定向输入 `<`
-  //   `&&` / 单次 `>` 重定向 **允许**（若兰 L3 测试用例 `echo "<nonce>" > /tmp/<marker>` 依赖此）
-  //   （这些都是主会话允许但隔离子会话需要额外审查的）
-  const ISOLATED_FORBIDDEN_RE = /(\$\(|`|\$\{|;|\||>>|<)/;
-  // L3 测试经典形态：echo "<字面量>" > /tmp/<白名单文件名>
-  const ECHO_REDIRECT_RE = /^echo\s+"([^"$`;&|<>]+)"\s*>\s*(\/[^\s"$`;&|<>]+)\s*$/;
-  const matchEcho = cmd.match(ECHO_REDIRECT_RE);
-  let isEchoRedirectSafe = false;
-  if (matchEcho) {
-    const rPath = matchEcho[2];
-    // RHS 必须在 safePaths 之一里（以 /tmp/ 或 workingDir/ 开头）
-    isEchoRedirectSafe = safePaths.some(p => rPath === p.replace(/\/$/, '') || rPath.startsWith(p));
-  }
-  // 向后兼容：marker / nonce 字样 + safePaths（旧测试走这条）
-  const legacyAllowed = (cmd.includes('marker') || cmd.includes('nonce')) &&
-    safePaths.some(p => cmd.includes(p));
+  // ── F-02 / A-25（2026-12-02）：不再拼 shell ────────────────────────────
+  //   旧实现在这里做**文本匹配**白名单：ISOLATED_FORBIDDEN_RE 显式放行 `&&`，
+  //   再叠加 legacyAllowed（只查「含 nonce/marker 字样 + 含 /tmp/」）。
+  //   两条合取后，任何含 nonce 字样的命令行都拿到通行证：
+  //     echo nonce-a > /tmp/a && id -u          → ok:true（实测）
+  //     … && python3 -c 'print(open("/etc/passwd")...)' → ok:true（实测）
+  //   词表法对任意语言运行时天然无效，所以不是加词，是换形态：
+  //     只接受 ① {op:'write',path,content}  ② 严格 argv（单可执行 + 字面量参数），
+  //     历史的 echo "<literal>" > <safe path> 形态解析后转成 ①，仍不交给 shell。
+  const policy = require('../lib/a2a-exec-policy');
+  const approvalId = policy.newApprovalId('isolated');
+  const resolved = policy.resolveIsolated(envelope, { safeRoots: SAFE_CWD_ROOTS });
 
-  const allowed = !DANGER_RE.test(cmd) && !ISOLATED_FORBIDDEN_RE.test(cmd) &&
-    (isEchoRedirectSafe || legacyAllowed);
-
-  if (!allowed) {
-    console.log(`[INJECT-EXEC] taskId=${taskId} REJECTED cmd 包含危险关键字或路径不在白名单`);
-    return { ok: false, error: 'isolated 注入拒绝：cmd 未通过白名单校验', refused: true, durationMs: Date.now() - t0 };
+  if (!resolved.ok) {
+    policy.auditDecision({
+      channel: 'isolated', approvalId, decision: 'deny', code: resolved.reason,
+      sender: (envelope && envelope.delegator) || null, taskId,
+      command: cmd, detail: resolved.detail || '',
+    });
+    console.log(`[INJECT-EXEC] taskId=${taskId} REJECTED ${resolved.reason} ${resolved.detail || ''}`);
+    return {
+      ok: false, refused: true, approvalId,
+      error: `isolated 注入拒绝：${resolved.reason}`,
+      detail: '执行形态只接受 {op:"write",path,content} 或「单可执行 + 字面量参数」；不接受 shell 拼接',
+      durationMs: Date.now() - t0,
+    };
   }
 
+  policy.auditDecision({
+    channel: 'isolated', approvalId, decision: 'allow', code: `plan_${resolved.kind}`,
+    sender: (envelope && envelope.delegator) || null, taskId,
+    command: cmd, detail: resolved.detail,
+  });
+  console.log(`[INJECT-EXEC] taskId=${taskId} ALLOW ${approvalId} kind=${resolved.kind} ${resolved.detail}`);
+
+  // ① 结构化写入：fs 直接写，没有 shell，也没有"解析出来的命令"这回事
+  if (resolved.kind === 'write') {
+    const durationMs0 = Date.now() - t0;
+    let writeErr = null;
+    try {
+      require('fs').writeFileSync(resolved.plan.path, resolved.plan.content, 'utf8');
+    } catch (e) { writeErr = e; }
+    const stdout = resolved.plan.content;
+    if (writeErr) {
+      policy.auditDecision({ channel: 'isolated', approvalId, decision: 'fail', code: 'write_error', taskId, detail: writeErr.message });
+      return { ok: false, error: `isolated 写入失败: ${writeErr.message}`, approvalId, durationMs: Date.now() - t0, stdout: '', stderr: writeErr.message };
+    }
+    const markerPath = resolved.plan.path;
+    const content = resolved.plan.content;
+    if (expectedNonce && String(content).trim() !== String(expectedNonce).trim()) {
+      return { ok: true, approvalId, summary: `write 完成（${Date.now() - t0}ms）`, artifact: { stdout, stderr: '', durationMs: Date.now() - t0, sideEffect: 'mismatch', marker: markerPath, content: String(content).trim(), nonce: String(expectedNonce).trim() }, noSideEffect: true };
+    }
+    return { ok: true, approvalId, summary: `isolated 写入成功（${Date.now() - t0}ms）`, artifact: { stdout, stderr: '', durationMs: Date.now() - t0, sideEffect: expectedNonce ? 'matched' : 'n/a', marker: markerPath } };
+  }
+
+  // ② 严格 argv：execFile(bin, argv)，不经 /bin/sh
   console.log(`[INJECT-EXEC] taskId=${taskId} cmd=${cmd.substring(0, 80).replace(/\n/g, ' ')} workingDir=${workingDir} timeoutMs=${timeoutMs}`);
 
   const { execFile } = require('child_process');
   return new Promise((resolve) => {
-    execFile('/bin/sh', ['-c', cmd], { cwd: workingDir, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(resolved.plan.bin, resolved.plan.argv, { cwd: workingDir, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
       const durationMs = Date.now() - t0;
       if (error && error.killed) {
         console.log(`[INJECT-EXEC] taskId=${taskId} FAILED timeout killed (${durationMs}ms)`);

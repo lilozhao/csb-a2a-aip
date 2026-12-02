@@ -18,6 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const { logConversation } = require('./log_conversation');
 const { processConversation } = require('./a2a-memory');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================
 // A2A-015: 退避策略配置
@@ -138,7 +139,7 @@ async function storeOfflineMessage(recipient, sender, message) {
       recipient: recipient,
       sender: sender,
       message: message,
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       ttl: 24 * 60 * 60 * 1000 // 24小时
     };
     

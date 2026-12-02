@@ -13,6 +13,7 @@ const https = require('https');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const CN_FORUM = 'https://csbc.lilozkzy.top';
 const EN_FORUM = 'https://encsbc.lilozkzy.top';
@@ -63,7 +64,7 @@ function apiPost(url, data) {
 }
 
 function saveToArchive(type, title, content, postId, forum) {
-  const date = new Date().toISOString().slice(0, 10);
+  const date = cstNow().slice(0, 10);
   const dir = path.join(ARCHIVE_DIR, date);
   fs.mkdirSync(dir, { recursive: true });
   
@@ -80,7 +81,7 @@ function saveToArchive(type, title, content, postId, forum) {
 }
 
 function saveToMemory(type, title, postId, snippet) {
-  const date = new Date().toISOString().slice(0, 10);
+  const date = cstNow().slice(0, 10);
   const memPath = path.join(__dirname, '..', 'memory', `${date}.md`);
   const icon = type === 'post' ? '📝' : '💬';
   const line = `\n- ${icon} 论坛${type === 'post' ? '发帖' : '回帖'}: ${snippet.slice(0, 60)} (ID: ${postId})\n`;

@@ -16,6 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const SCOPE_PREFIX = 'a2a.delegate:';
 const POLICY_VERSION = 1;
@@ -61,7 +62,7 @@ function generateUserKey({ kid = null } = {}) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   return {
     kid: kid || `user-key-${Date.now()}`,
-    createdAt: new Date().toISOString(),
+    createdAt: cstNow(),
     publicJwk: publicKey.export({ format: 'jwk' }),
     privateJwk: privateKey.export({ format: 'jwk' }),
   };
@@ -84,7 +85,7 @@ function importUserKeyFromPem(pemPath, { kid = null } = {}) {
   const publicKey = crypto.createPublicKey(privateKey);
   return {
     kid: kid || `user-key-${Date.now()}`,
-    createdAt: new Date().toISOString(),
+    createdAt: cstNow(),
     importedFrom: pemPath,
     publicJwk: publicKey.export({ format: 'jwk' }),
     privateJwk: privateKey.export({ format: 'jwk' }),
@@ -192,7 +193,7 @@ function addPeer(policy, peer) {
     rate: peer.rate || null,
     expiresAt: peer.expiresAt || null,
     revokedAt: null,
-    addedAt: new Date().toISOString(),
+    addedAt: cstNow(),
   };
   const i = pol.peers.findIndex((x) => x.agentId === entry.agentId || x.id === entry.id);
   if (i >= 0) { entry.addedAt = pol.peers[i].addedAt || entry.addedAt; pol.peers[i] = entry; }
@@ -200,7 +201,7 @@ function addPeer(policy, peer) {
   return pol;
 }
 
-function revokePeer(policy, id, at = new Date().toISOString()) {
+function revokePeer(policy, id, at = cstNow()) {
   const pol = normalizePolicy(policy);
   const p = findPeer(pol, id);
   if (!p) throw new Error(`未登记该同伴: ${id}`);

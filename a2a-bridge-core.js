@@ -45,6 +45,7 @@ const DELEGATION_TYPES = Object.freeze({
  *  本模块消费其生成镜像 ./a2a-scope-levels.js（AUTO-GENERATED，勿手改；重跑 workspace/scripts/gen-a2a-scope-levels.js）
  *  read/notify = L2 可发起（R1 T2 全票 B）；write/shell = 必须 L3 用户确认 */
 const SCOPE_LEVELS = require('./a2a-scope-levels');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 /** 信任等级序（用于比较） */
 const LEVEL_ORDER = Object.freeze({ L0: 0, L1: 1, L2: 2, L3: 3 });
@@ -115,6 +116,28 @@ function validateEnvelope(msg) {
   if (typeof d.target !== 'string' || d.target.trim().length === 0) {
     return { ok: false, reason: REASON.ENVELOPE_INVALID, detail: 'target 必须是非空字符串（委托表达式）' };
   }
+  // [F-01 / 2026-12-02] scope 与执行能力解耦（评审 P0）
+  //   原实现只按 scope 决定要不要 L3 确认，而执行能力与 scope 无关：
+  //   scope=read（只需 L2）照样带 isolated:true 进 injectIsolated → /bin/sh -c。
+  //   实测同一条命令：read+L2 → confirmL3 调用 0 次就直达执行段。
+  //   修法（第一层，声明层）：read/notify 是**只读语义**，不允许携带任何执行意图字段。
+  //   第二层在 requiredLevel()：即使 scope 写成 read，只要带了执行字段，门槛按 shell 算。
+  if (d.scope === 'read' || d.scope === 'notify') {
+    const execFields = [];
+    if (d.isolated === true) execFields.push('isolated');
+    if (d.op != null) execFields.push('op');
+    if (d.command != null) execFields.push('command');
+    if (d.path != null) execFields.push('path');
+    if (d.content != null) execFields.push('content');
+    if (d.expectedMarker != null) execFields.push('expectedMarker');
+    if (execFields.length) {
+      return {
+        ok: false,
+        reason: REASON.ENVELOPE_INVALID,
+        detail: `scope=${d.scope} 是只读语义，不得携带执行字段：${execFields.join(',')}（F-01）`,
+      };
+    }
+  }
   // refusable：缺省 true；显式 false → 无效声明（T4 精神底线）
   if (d.refusable === false) {
     return { ok: false, reason: REASON.REFUSAL_NOT_ALLOWED, detail: 'refusable=false 无效：拒绝权不可让渡（T4 全票 A）' };
@@ -169,8 +192,27 @@ function validateEnvelope(msg) {
  * @param {string} scope
  * @returns {string} 'L2' | 'L3'
  */
-function requiredLevel(scope) {
-  return SCOPE_LEVELS[scope] || 'L3'; // 未知 scope 按最严处理（校验层已拦截，双保险）
+function requiredLevel(scope, envelope) {
+  const base = SCOPE_LEVELS[scope] || 'L3'; // 未知 scope 按最严处理（校验层已拦截，双保险）
+  // [F-01 / 2026-12-02] 只要信封带执行意图，门槛就按 shell 算 —— 声明不能降低执行的门槛。
+  //   这条与 validateEnvelope 的字段拦截是两层：那层拦"read 带执行字段"，
+  //   这层保证即使将来新增 scope 名，也不会因为漏改映射表而让执行拿到低门槛。
+  const e = envelope || {};
+  const wantsExec = e.isolated === true
+    || (e.op != null)
+    || (e.command != null && e.command !== e.target);  // command 与 target 不同 = 显式执行指令
+  if (wantsExec) return 'L3';
+  return base;
+}
+
+/**
+ * 信封的「实际能力」——用于回执与审计，不用于放宽任何检查。
+ * scope 说的是"我想干什么"，这里说的是"它实际会干什么"。
+ */
+function effectiveScope(envelope) {
+  const e = envelope || {};
+  if (e.isolated === true || e.op != null || (e.command != null && e.command !== e.target)) return 'shell';
+  return e.scope || 'unknown';
 }
 
 /**
@@ -179,10 +221,10 @@ function requiredLevel(scope) {
  * @param {string} scope 委托范围（必须在 SCOPE_LEVELS 内；未知 scope 一律不达标——双保险）
  * @returns {boolean}
  */
-function trustSufficient(agentLevel, scope) {
+function trustSufficient(agentLevel, scope, envelope) {
   if (!(scope in SCOPE_LEVELS)) return false; // 未知 scope 不达标（校验层已拦，双保险）
   const have = LEVEL_ORDER[agentLevel];
-  const need = LEVEL_ORDER[requiredLevel(scope)];
+  const need = LEVEL_ORDER[requiredLevel(scope, envelope)];
   if (have === undefined || need === undefined) return false;
   return have >= need;
 }
@@ -208,7 +250,7 @@ function buildReceipt({ delegator, scope, startedAt, result }) {
       scope,
       durationMs,
       result,
-      completedAt: new Date().toISOString(),
+      completedAt: cstNow(),
     },
   };
 }
@@ -315,11 +357,11 @@ async function handleInbound(msg, ctx) {
 
   // 2. 等级判定（T2 全票 B：read/notify=L2；write/shell=L3）
   const agentLevel = await ctx.getTrustLevel(ctx.sender?.url || '');
-  if (!trustSufficient(agentLevel, envelope.scope)) {
+  if (!trustSufficient(agentLevel, envelope.scope, envelope)) {
     const receipt = buildFailureReceipt({
       delegator: senderLabel, scope: envelope.scope, startedAt,
       reason: REASON.TRUST_INSUFFICIENT,
-      detail: `发起方信任等级 ${agentLevel || '未知'}，${envelope.scope} 类委托需 ${requiredLevel(envelope.scope)}`,
+      detail: `发起方信任等级 ${agentLevel || '未知'}，${envelope.scope} 类委托（实际能力 ${effectiveScope(envelope)}）需 ${requiredLevel(envelope.scope, envelope)}`,
     });
     // [明澈原则 P1「拒绝要计分」· 2026-10-02] 信任等级不足也是拒绝：必须落账。
     await _recordEvidence(ctx, {
@@ -372,7 +414,7 @@ async function handleInbound(msg, ctx) {
 
   // 4. L3 门槛范围（write/shell）→ 用户确认（阿昭：超时降级=拒绝，不静默执行）
   //    UAC 命中则跳过本步（autoApprove）
-  if (requiredLevel(envelope.scope) === 'L3' && !autoApprove) {
+  if (requiredLevel(envelope.scope, envelope) === 'L3' && !autoApprove) {
     let confirm;
     try {
       confirm = ctx.confirmL3 ? await ctx.confirmL3(envelope, { taskId, sender: ctx.sender }) : { ok: false };
@@ -481,7 +523,7 @@ async function handleInbound(msg, ctx) {
           reason: e.message || 'inject 失败',
           fallback: 'P0 诚实指路（能力边界声明 + 复核通道规则）',
           taskId,
-          at: new Date().toISOString(),
+          at: cstNow(),
         });
       } catch (_) { /* 留痕失败不影响主流程 */ }
     }
@@ -507,6 +549,7 @@ module.exports = {
   DEFAULTS,
   validateEnvelope,
   requiredLevel,
+  effectiveScope,
   trustSufficient,
   buildReceipt,
   buildFailureReceipt,

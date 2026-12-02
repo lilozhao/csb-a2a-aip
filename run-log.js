@@ -14,6 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const LOG_DIR = path.join(__dirname, '..', 'memory', 'logs', 'tools');
 
@@ -32,7 +33,7 @@ if (!fs.existsSync(LOG_DIR)) {
  */
 function write(level, tool, message, data = {}) {
   const entry = {
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     level,
     tool,
     message,
@@ -40,7 +41,7 @@ function write(level, tool, message, data = {}) {
   };
 
   // 写入今日日志文件
-  const today = new Date().toISOString().slice(0, 10);
+  const today = cstNow().slice(0, 10);
   const logFile = path.join(LOG_DIR, `${tool}-${today}.log`);
   
   try {
