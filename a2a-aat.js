@@ -578,6 +578,10 @@ function verifyInbound(sender, { expectedAudience } = {}) {
             + (mapped ? `（对应已固定 Agent: ${stripEmojiSafe(mapped.name)}）` : '')
             + ' —— 声称来源与签名身份不一致，拒绝',
         ),
+        // [2026-12-03] 失败分支一律带指纹：否则事后分不清「换了钥」还是「同一把钥我配错」。
+        //   bad_signature 分支早就带了，这条漏了 —— 12-03 探针实测 envelope 里 fingerprint=null 才发现。
+        issuer: r.payload ? r.payload.iss : iss,
+        keyFingerprint: _kp(pinned.key),
       };
     }
     console.warn(`[AAT] ℹ️ sender.url(${senderHost}) 是回环地址，不作为身份线索；按签名主体 ${r.payload.iss} 认定`);
