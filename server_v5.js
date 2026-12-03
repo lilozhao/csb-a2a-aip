@@ -296,6 +296,8 @@ const auditLogger = securityAdapter.createAuditLogger();
 
 // 异常检测（Phase 3）: 限流拒绝→failure / 成功→success，告警→console+可选飞书
 const anomalyDetector = securityAdapter.createAnomalyDetector();
+// [2026-12-03 明德] F-09 状态位补线：创建成功要如实上报，否则 /health 的 anomalyEnabled 恒 false
+securityAdapter.markAnomalyEnabled(!!anomalyDetector);
 
 const e2eManager = new E2EEncryption({
   masterKey: process.env.A2A_ENCRYPTION_KEY || null,
@@ -722,6 +724,9 @@ if (securityAdapter.source === 'csb-security' && handshakeAIDPath && handshakeKe
       // [TrustBridge] 握手完成 → 注册信任会话（消息层信任校验优先使用）
       onSession: (session) => trustBridge.registerHandshakeSession(session),
     }));
+    // [2026-12-03 明德] F-09 状态位补线：端点真的挂上了才置 true。
+    //   上游 5.3.25 只加了读取端，从未调用 markHandshakeMounted → /health 永远报「握手未挂载」（假红）。
+    securityAdapter.markHandshakeMounted(true);
     console.log(`[A2A] ✅ 对等握手端点已启用: /a2a/handshake (${calleeAID.agent_id})`);
     console.log(`[A2A]    allowedScopes: [${allowedScopes.join(', ')}]`);
   } catch (e) {
@@ -1219,7 +1224,9 @@ app.get('/health', (req, res) => {
     try {
       const st = rateLimiter.getStats();
       const buckets = st.buckets != null ? st.buckets : st.totalBuckets;
-      return { ok: buckets !== 0 && st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
+      // [2026-12-03 明德] 空桶 ≠ 限流不可用：空闲实例（刚启动/无流量）buckets 恒 0，
+      //   旧判据把它当故障，会长期假红。可用性只看 enabled；桶数照报，供观察。
+      return { ok: st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
     } catch (e) { return { ok: false, hint: `限流未挂载：${e.message}` }; }
   })();
   // [F-09] csb-security 缺失是静默降级：握手端点不挂载、异常检测返回 null，
