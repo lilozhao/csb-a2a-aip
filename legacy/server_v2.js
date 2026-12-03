@@ -1,4 +1,13 @@
 #!/usr/bin/env node
+// ⛔ 已归档（F-03 / 2026-12-02）：本文件把远端可控的 title/content/author 拼进 shell，
+//    且 /a2a 入口直连命令执行。评审实测：一条含引号的帖子标题即命令注入。
+//    保留在此仅为历史参考与差异对比，**不可部署**。
+//    迁移：node server.js（= server_v5.js），入口已收敛。
+if (process.env.A2A_ALLOW_ARCHIVED_SERVER !== '1') {
+  console.error('[ARCHIVED] %s 已归档且禁止启动（F-03）。请用 node server.js（v5）。', require('path').basename(__filename));
+  console.error('           确需本地考古请显式设置 A2A_ALLOW_ARCHIVED_SERVER=1。');
+  process.exit(1);
+}
 const config = require('./config/loader');
 /**
  * A2A Server v2

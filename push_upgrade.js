@@ -9,6 +9,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const UPGRADE_DIR = process.env.A2A_DIR || path.join(__dirname); // [2026-09-09] 动态化
 const LOG_DIR = '/home/node/.openclaw/workspace/memory/a2a_upgrade_logs';
@@ -172,7 +173,7 @@ async function pushUpgradeToAgent(agentName, agentUrl) {
 
 // 主流程
 (async () => {
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const timestamp = cstNow().replace(/[:.]/g, '-');
   const logFile = path.join(LOG_DIR, `upgrade_${timestamp}.log`);
   
   console.log('╔════════════════════════════════════════════════════╗');

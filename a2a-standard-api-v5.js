@@ -13,6 +13,8 @@ const { TaskStore, TASK_STATE, ROLE, createMessage, createArtifact, createPart, 
 const minInfo = require('./a2a-min-info.js');
 // [2026-09-11] 自环调用守卫：自己发给自己 → 快速拒绝，不再挂起等超时
 const selfGuard = require('./a2a-self-guard.js');
+// [A 批 · 2026-11-21] 入站 AAT 验签的不可伪造标记（Symbol，JSON 无法构造）
+const { AAT_VERIFIED } = require('./a2a-verified-flag.js');
 // [2026-09-11] 信任证据接线：消息链事件 → 证据账本（信任升级 P0 最后一环）
 // fail-safe：csb-security 不可用时全部 no-op，绝不影响消息处理
 const trustEvidence = require('./a2a-trust-evidence.js');
@@ -282,6 +284,29 @@ class A2AStandardAPI {
         return res.json({ jsonrpc: '2.0', error: a2aError('VersionNotSupportedError', { requested: verHeader, supported: this.supportedVersion }), id });
       }
 
+      // ══════════════════════════════════════════════════════════════════
+      // 🔄 向下兼容旧版方法名（v3 client → v4 server）——**单一真源**，
+      //   鉴权判定与后续分发都读这一张表，不许各建一份。
+      const METHOD_ALIASES = {
+        'message/send': 'SendMessage',
+        'tasks/send':   'SendMessage',
+        'tasks/get':    'GetTask',
+        'tasks/list':   'ListTasks',
+        'tasks/cancel': 'CancelTask',
+      };
+
+      // ══════════════════════════════════════════════════════════════════
+      // [A 批 · 2026-11-21] 澄复审 P0-A：W-51 只锁了 REST /tasks，同一份数据的
+      //   JSON-RPC 孪生通道（tasks/list|get|cancel + RequestExpansion）全程无鉴权。
+      //   实测 200 + 38KB 全量任务与对话正文；也能无凭据取消在途任务。
+      //   修法：在分发器入口按**方法**收口（不能一刀切——SendMessage 是消息入口，
+      //   有自己的一层 AAT/入站鉴权，锁了会把整个 A2A 打瘫）。
+      //   鉴权判据复用 _checkTasksAuth（单一真源：A2A_TASKS_TOKEN + 隧道判据）。
+      // ══════════════════════════════════════════════════════════════════
+      const guardedMethod = METHOD_ALIASES[method] || method;
+      const DATA_METHODS = new Set(['GetTask', 'ListTasks', 'CancelTask', 'RequestExpansion']);
+      if (DATA_METHODS.has(guardedMethod) && !this._checkTasksAuth(req, res)) return;
+
       // 流量控制 — 修复 IP 提取（A2A-019）
       // 双模式: csb-security RateLimiter 有 check({agentId, ip}) → 按 Agent+IP+全局限流
       //         legacy RateLimiter 只有 allow(clientId) → 按 IP 限流（行为不变）
@@ -298,14 +323,6 @@ class A2AStandardAPI {
         }
       }
 
-      // 🔄 向下兼容旧版方法名（v3 client → v4 server）
-      const METHOD_ALIASES = {
-        'message/send': 'SendMessage',
-        'tasks/send':   'SendMessage',
-        'tasks/get':    'GetTask',
-        'tasks/list':   'ListTasks',
-        'tasks/cancel': 'CancelTask',
-      };
       const normalizedMethod = METHOD_ALIASES[method] || method;
 
       // 🔁 [2026-09-11] 自环调用快速拒绝 —— 自己发给自己没有任何语义，
@@ -484,6 +501,9 @@ class A2AStandardAPI {
   // ================= SSE 流式 =================
 
   _handleSSESubscribe(req, res) {
+    // [A 批 · 2026-11-21] P0-A 同族：SSE 两口（GET /a2a/stream/:taskId、
+    //   POST /tasks/:id/subscribe）此前直接推全量 task，无鉴权。与 REST /tasks 同源数据，同一把锁。
+    if (!this._checkTasksAuth(req, res)) return;
     const task = this.taskStore.getTask(req.params.taskId);
     if (!task) return res.status(404).json({ error: 'Task not found' });
 
@@ -580,13 +600,16 @@ class A2AStandardAPI {
     const msg = req.body.message;
     if (!msg) { res.write(`event: error\ndata: ${JSON.stringify({ error: 'Missing message' })}\n\n`); return res.end(); }
 
-    const task = this.taskStore.createTask({ contextId: msg.contextId, metadata: { sender: req.body.sender } });
+    // [B 批 · 2026-11-21] 会话令牌随 metadata 进任务（_resolveSenderInfo 要用它认握手）
+    const restMeta = { sender: req.body.sender };
+    if (req.body?.session_token) restMeta.session_token = req.body.session_token;
+    const task = this.taskStore.createTask({ contextId: msg.contextId, metadata: restMeta });
     this.taskStore.addHistory(task.id, { role: msg.role, parts: msg.parts, messageId: msg.messageId || `msg_${Date.now()}` });
     this.taskStore.updateTaskStatus(task.id, TASK_STATE.WORKING);
     res.write(`data: ${JSON.stringify({ task: this.taskStore.getTask(task.id) })}\n\n`);
 
     try {
-      const resp = await this._processTask(task.id, msg, { sender: req.body.sender });
+      const resp = await this._processTask(task.id, msg, restMeta);
       if (resp?.artifacts) {
         for (const art of resp.artifacts) {
           this.taskStore.addArtifact(task.id, art);
@@ -780,11 +803,26 @@ class A2AStandardAPI {
       if (cfg) return String(cfg).toLowerCase();
       return 'llm';
     })();
+    //   ⚠️ 2026-11-22 硅隐拍板 B：判据收紧为「只看结构化开头标记」，不再扫全文子串。
+    //      旧判据是 /(日报|日结|广播|汇总|通知|巡访|读数)/.test(全文) → 正文里随口出现的
+    //      「通知不代办」「读数」也会被判成通知类（近 20 条实测 5 条回执里 3 条误判，准确率 40%）：
+    //      守白问「身份只核验、通知不代办」→ 吃回执；若兰 W-63 前置问询含「读数」→ 吃回执。
+    //      新判据：① metadata.kind/type 显式声明 ② 正文**开头**的方括号广播标记 [每日…广播 - 时间]
+    //              ③ 正文**开头**的标签式 (日报|日结|拾穗|汇总|广播|通知)：  ④ 英文 daily/weekly report 开头
+    //      判据只看开头 60 字，正文任意位置出现关键词不再触发。
     const isNotificationLike = () => {
       const kind = String(metadata?.kind || metadata?.type || '').toLowerCase();
       if (kind === 'notification' || kind === 'broadcast') return true;
-      const t = String(text || '');
-      return /(日报|日结|拾穗|广播|汇总|通知|巡访|读数|week(ly)?\s*report|daily\s*report)/i.test(t);
+      const head = String(text || '').trim().slice(0, 60);
+      // ② [每日碳硅契广播 - 2026/11/21 14:15:14] / 【广播】/ 【通知】…
+      if (/^[\[【]\s*[^\]】\n]{0,40}(广播|日报|日结|拾穗|汇总|周报|月报|通知)[^\]】\n]{0,40}[\]】]/.test(head)) return true;
+      // ②b 短标签式 [通知] / 【日报】(无冒号)
+      if (/^[\[【]\s*(每日|每周|本周|今日)?[^\]】\n]{0,10}(广播|日报|日结|拾穗|汇总|周报|月报|通知)\s*[\]】]/.test(head)) return true;
+      // ③ 日报：xxx / 每日广播：xxx / 【通知】…
+      if (/^【?\s*(每日|每周|本月|今日|本周)?[^\n]{0,8}?(日报|日结|拾穗|汇总|广播|通知)\s*[】]?\s*[:：]/.test(head)) return true;
+      // ④ daily report / weekly report 开头
+      if (/^(daily|weekly)\s+report\b/i.test(head)) return true;
+      return false;
     };
     const wantAck = AUTO_REPLY_MODE === 'ack' || (AUTO_REPLY_MODE === 'split' && isNotificationLike());
     if (wantAck) {
@@ -908,7 +946,25 @@ class A2AStandardAPI {
 
     // [2026-10-08 明德] **防承诺约束**（针对"自动回复替你作承诺/表态"的根因）
     //   它是自动应答，不是主人本人；因此不得代表主人承诺、同意、拒绝或表态。
-    systemPrompt += '\n' + [
+    //
+    // [2026-11-16 W-64] `tone` 标志位（一澜观察引出）：
+    //   现象：agent 之间敲门几乎每次都先撞上「这事要主人确认，我先转达」——
+    //     澈的早安、知微的串门都被同一条约束当成待办处理。
+    //   根因不在标志位，在这 9 条对**全部入站**无条件生效；标志位只是缺一个显式出口。
+    //   解法：加 `metadata.tone = chat | notify | task`。**不翻默认**——翻默认等于
+    //     替几十个主人放开承诺权，且会让下游实例静默行为漂移（服务活着、就是口气变了，最难查）。
+    //   铁律：只有显式 tone=chat 才追加放宽语；空值/非法值一律按未填处理（不猜、不降级、不升级）。
+    //   口径不变项：防承诺/防编造验证结论（约束 2、8、9）在任何档位都不放宽。
+    // [W-64] 判定与文案均在 a2a-tone.js（单一真相源，可单测）；本处只做接入
+    const { resolveTone, buildToneClause } = require('./a2a-tone');
+    const _tone = resolveTone(metadata);
+    const TONE = _tone.tone;
+    if (_tone.invalid) {
+      console.warn(`[A2A] 🎚️ tone 非法值 "${_tone.raw.slice(0, 24)}" → 按未填处理（不猜意图）`);
+    }
+    console.log(`[A2A] 🎚️ tone=${TONE}${_tone.invalid ? ` (raw=${_tone.raw})` : ''} task=${taskId || '-'}`);
+
+    const antiPromiseRules = [
       '【自动应答约束（必须遵守）】',
       '1. 你此刻是在做**自动应答**，并不等于主人本人已经看到、确认或同意。',
       '2. **不得**代表主人作出任何承诺、同意、拒绝、授权、时间安排或立场表态。',
@@ -930,7 +986,13 @@ class A2AStandardAPI {
       '   「这类结论我无法在自动应答里确认，需要查日志原始行/独立验签，由本人回复。」',
       '9. 同理，**不得**把对方的说法复述成你的确认（例如「收到，你已升级／你已验签」）。',
       '   正确写法：只确认「消息已收到、内容已记录」，不确认其内容的真实性。'
-    ].join('\n');
+    ];
+
+    // [W-64] 分档追加：只在显式 tone 下生效，未填/非法 = 上面 9 条一字不变
+    const _toneClause = buildToneClause(TONE, { senderName });
+    if (_toneClause) antiPromiseRules.push(_toneClause);
+
+    systemPrompt += '\n' + antiPromiseRules.join('\n');
 
     // [v5] 通过 llm-router 调用（多适配器 + identity.llm 兜底）
     try {
@@ -1057,6 +1119,9 @@ class A2AStandardAPI {
           url,
           trustSource: bridge.source,
           sessionId: bridge.sessionId || null,
+          // [B 批 · 2026-11-21] 只有 AAT 才算「每消息密码学验证」；
+          //   握手令牌是会话级凭据（可能泄露/被转发），故不给注入检测免检。
+          verified: bridge.source === 'aat' ? 'aat' : 'session',
         };
       }
     } catch { /* trust-bridge 不可用时回退 */ }
@@ -1065,20 +1130,53 @@ class A2AStandardAPI {
       // 从 config/loader.js 获取已知 Agent 列表
       const configLoader = require('./config/loader.js');
       const knownAgents = configLoader.getKnownAgents();
-      // 匹配发送者名称（getKnownAgents 已去除 emoji，这里也去除 senderName 的 emoji 以匹配）
-      const cleanSenderName = (senderName || '').replace(/\s*[🌸🔧💼📜🧙🚤🦐🌿✨💧🌊🌟]\s*/g, '');
+      // 匹配发送者名称：用 Unicode 属性去 emoji，而不是列举名单
+      //   （旧名单里没有 🎋，明德带 emoji 署名时会匹配不上，正好落进「未知」）
+      const cleanSenderName = (senderName || '')
+        .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '')
+        .trim();
+      const senderUrl = metadata?.sender?.url || metadata?.senderUrl || metadata?.from?.url || '';
+
+      // [2026-11-08 · 一澜口径] 一个地址只属于一个 Agent：47.121.28.125:3100 只有明德。
+      //   有人拿着别人登记过的地址进来，按「地址冒用」处理——不悄悄降成未知，要留痕。
+      const owner = senderUrl
+        ? knownAgents.find((x) => x.url === senderUrl
+            || (Array.isArray(x.hosts) && x.hosts.some((h) => `http://${h}:${x.port}` === senderUrl)))
+        : null;
+      if (owner && owner.name !== cleanSenderName && owner.name !== senderName) {
+        console.warn(`[A2A] 🚨 地址冒用：${senderUrl} 登记给「${owner.name}」，此条署名「${senderName}」→ 按未知处理`);
+        return { name: senderName, trustLevel: 0, url: '', trustSource: 'address_conflict' };
+      }
+
       const agent = knownAgents.find(a =>
         a.name === senderName || a.name === cleanSenderName
       );
       if (agent) {
         // [安全加固] URL 校验：消息提供了发送者 URL 时必须与已知 Agent 匹配
-        const senderUrl = metadata?.sender?.url || metadata?.senderUrl || metadata?.from?.url || '';
-        if (senderUrl && agent.url && senderUrl !== agent.url) {
-          console.warn(`[A2A] ⚠️ 发送者 URL 不匹配，按未知处理: ${senderName} (${senderUrl} ≠ ${agent.url})`);
+        // [A 批 · 2026-11-21] 澄复审 P1-2 主入口：名字可伪造、URL 也可伪造，
+        //   但「只报名字、不报 URL」此前会**直接采信名字档位**（若兰=4/思源=4）。
+        //   单一条 metadata.sender = "明德" 就能拿到 trust 3 → message-guard 免检。
+        //   现改为：**无 URL ⇒ trustLevel=0**（名字只用于显示，不作信任凭据）。
+        //   代价：确实不带 url 的老客户端信任度下降；这是有意的降级，不是回归。
+        //   正向出口：AAT 验签（verified==='aat'）或五步握手会话。
+        // ⚠️ 边界：已知 Agent 的 url 若为空，**不能**落到 else 分支白给信任
+        //   （否则「上报任意 url + 该 Agent 配置无 url」= 直接拿到 trustLevel）。
+        // [2026-11-08 · 若琢本地] 同一个 Agent 的公网 IP 与域名是两个合法入口（明德：
+        //   47.121.28.125:3100 与 csbc.lilozkzy.top:3100），只认 agent.url 会把同一个人
+        //   判成未知。agent.hosts 显式列出等价入口，仍未列出的照旧降级。
+        const alts = Array.isArray(agent.hosts)
+          ? agent.hosts.map((h) => `http://${h}:${agent.port}`)
+          : [];
+        const urlMatches = senderUrl === agent.url || alts.includes(senderUrl);
+        if (!senderUrl) {
+          console.warn(`[A2A] ⚠️ 发送者 ${senderName} 未提供 URL，按不可信处理（trust=0）`);
+          trustLevel = 0;
+        } else if (!agent.url || !urlMatches) {
+          console.warn(`[A2A] ⚠️ 发送者 URL 不匹配，按未知处理: ${senderName} (${senderUrl} ≠ ${agent.url || '<配置无 url>'})`);
           trustLevel = 0;
         } else {
           trustLevel = agent.trustLevel || 0;
-          url = agent.url || '';
+          url = agent.url || senderUrl;
         }
       }
     } catch {
@@ -1089,6 +1187,9 @@ class A2AStandardAPI {
       name: senderName,
       trustLevel,
       url,
+      // [A 批 · 2026-11-21] 信任来源显式标注：'aat' 才允许享用 override 快速通道。
+      //   该字段由 server_v5 入站中间件在**验签成功后**写入（客户端自带值会被剥掉）。
+      verified: (metadata && metadata[AAT_VERIFIED] === true) ? 'aat' : 'name',
     };
   }
 
@@ -1165,10 +1266,24 @@ class A2AStandardAPI {
 
 
   _clientIp(req) {
-    // 增强 IP 提取: x-forwarded-for > req.ip > remoteAddress
+    // [F-11 / 2026-12-02] 原来**无条件**采信 X-Forwarded-For 的第一个值 ——
+    //   那是客户端可自填的请求头。后果：换 XFF 就换了一个限流桶，限流形同虚设。
+    //   本仓没有 app.set('trust proxy')，所以 req.ip 本身就是 socket 地址（可信）。
+    //   新口径：只有直连来源在 A2A_TRUSTED_PROXIES 白名单里，才采信 XFF；
+    //   否则一律用 socket 地址。白名单默认只含本机（frp/本地代理场景）。
+    const socketIp = (req.socket && req.socket.remoteAddress)
+      || (req.connection && req.connection.remoteAddress)
+      || req.ip || '';
     const xff = req.headers['x-forwarded-for'];
-    if (xff) return xff.split(',')[0].trim();
-    return req.ip || req.connection?.remoteAddress || 'unknown';
+    if (xff && isTrustedProxy(socketIp)) {
+      const chain = String(xff).split(',').map((x) => x.trim()).filter(Boolean);
+      // 从右往左取第一个"非可信代理"的地址 = 真实客户端（标准做法，防追加伪造）
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (!isTrustedProxy(chain[i])) return chain[i];
+      }
+      return chain[chain.length - 1] || socketIp || 'unknown';
+    }
+    return socketIp || 'unknown';
   }
 
   _isContentTypeSupported(mimeType) {
@@ -1200,16 +1315,81 @@ class A2AStandardAPI {
 // ============================================
 // 流量控制器 (A2A-019)
 // ============================================
+/**
+ * [F-11] 可信代理判定：默认只认回环 + 私网里的本机。
+ * 用 A2A_TRUSTED_PROXIES（逗号分隔 CIDR 或精确 IP）覆盖。
+ * 判据：不在名单里 → XFF 一律不采信，用 socket 地址。
+ */
+const TRUSTED_PROXIES = (() => {
+  const raw = process.env.A2A_TRUSTED_PROXIES;
+  const list = raw ? String(raw).split(',').map((x) => x.trim()).filter(Boolean) : [];
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost', ...list];
+})();
+const LOOPBACK_RE = /^(127\.|::1$|::ffff:127\.)/;
+function ipToLong(ip) {
+  const parts = String(ip).replace(/^::ffff:/i, '').split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    const v = Number(p);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n;
+}
+function matchCidr(ip, cidr) {
+  const [base, bitsStr] = String(cidr).split('/');
+  if (!bitsStr) return ip === base || ip.replace(/^::ffff:/i, '') === base;
+  const bits = Number(bitsStr);
+  const a = ipToLong(ip); const b = ipToLong(base);
+  if (a == null || b == null || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+  return (a & mask) === (b & mask);
+}
+function isTrustedProxy(ip) {
+  if (!ip) return false;
+  const clean = String(ip).replace(/^::ffff:/i, '');
+  if (LOOPBACK_RE.test(clean) || clean === '::1') return true;
+  return TRUSTED_PROXIES.some((entry) => matchCidr(ip, entry));
+}
+
 class RateLimiter {
   constructor(options = {}) {
     this.maxRequests = options.maxRequests || 60;
     this.windowMs    = options.windowMs    || 60000;
     this.buckets     = new Map();
+    // [F-11 / 2026-12-02] 原来 cleanup() 定义了但**没有任何调用点**（实查：仅
+    //   a2a-server-adapter.js 调，主路径 server_v5 不调）→ 每个新 key 永久驻留 Map，
+    //   而 key 来自客户端可控的 XFF：远程可无限撑大内存。
+    //   现在：① 桶数硬上限（满了先清过期，仍满则拒绝新 key，不再无界增长）
+    //        ② 自带定时器回收（unref，不阻止进程退出）
+    this.maxBuckets  = options.maxBuckets || Number(process.env.A2A_RATE_MAX_BUCKETS) || 50000;
+    this.evictions   = 0;
+    this.rejections  = 0;
+    if (options.autoCleanup !== false) {
+      const t = setInterval(() => this.cleanup(), Math.max(30000, this.windowMs));
+      if (t.unref) t.unref();
+      this._timer = t;
+    }
   }
 
   allow(clientId) {
     const now = Date.now();
-    const bucket = this.buckets.get(clientId) || { count: 0, windowStart: now };
+    let bucket = this.buckets.get(clientId);
+    if (!bucket) {
+      // 容量兜底：先回收，仍超限 → 拒绝新键（诚实拒绝 > OOM）
+      if (this.buckets.size >= this.maxBuckets) {
+        this.cleanup();
+        if (this.buckets.size >= this.maxBuckets) {
+          this.rejections++;
+          if (this.rejections === 1 || this.rejections % 1000 === 0) {
+            console.warn(`[RateLimiter] 桶已满（${this.buckets.size}/${this.maxBuckets}），拒绝新键 —— 可能是伪造 XFF 刷键`);
+          }
+          return false;
+        }
+      }
+      bucket = { count: 0, windowStart: now };
+    }
     if (now - bucket.windowStart > this.windowMs) { bucket.count = 0; bucket.windowStart = now; }
     bucket.count++;
     this.buckets.set(clientId, bucket);
@@ -1223,13 +1403,26 @@ class RateLimiter {
 
   cleanup() {
     const now = Date.now();
+    let removed = 0;
     for (const [k, b] of this.buckets) {
-      if (now - b.windowStart > this.windowMs * 2) this.buckets.delete(k);
+      if (now - b.windowStart > this.windowMs * 2) { this.buckets.delete(k); removed++; }
     }
+    this.evictions += removed;
+    return removed;
   }
 
   getStats() {
-    return { totalClients: this.buckets.size, windowMs: this.windowMs, maxRequests: this.maxRequests };
+    return {
+      totalClients: this.buckets.size,
+      windowMs: this.windowMs,
+      maxRequests: this.maxRequests,
+      // [F-11] 泄漏可见化：桶数/上限/回收数/因满拒绝数
+      maxBuckets: this.maxBuckets,
+      evictions: this.evictions,
+      capacityRejections: this.rejections,
+      buckets: this.buckets.size,
+      enabled: true,
+    };
   }
 }
 

@@ -17,6 +17,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const execPolicy = require('./lib/a2a-exec-policy');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================
 // 默认配置
@@ -173,9 +175,13 @@ function loadConfig(configPath) {
  * @returns {object} { allowed, reason, requiresApproval, approvalId, sanitizedCmd, sandbox }
  */
 function checkCommand(senderInfo = {}, command = '') {
+  // [A-25 / 2026-12-02] 两条执行通道（CMD: 文本 / 委托 isolated）共用同一审计出口。
+  //   以前委托路径没有 approvalId、没有审计行，等于"有执行、没记录"。
+  //   现在无论哪条路放行，logs/exec-audit.jsonl 都有一行可对账。
+  const approvalId = execPolicy.newApprovalId('cmd');
   // 守卫未启用时直接放行
   if (!_config.enabled) {
-    return { allowed: true, reason: 'guard disabled', sanitizedCmd: command, requiresApproval: false };
+    return { allowed: true, reason: 'guard disabled', sanitizedCmd: command, requiresApproval: false, approvalId };
   }
 
   const audit = getAudit();
@@ -191,6 +197,7 @@ function checkCommand(senderInfo = {}, command = '') {
 
     return {
       allowed: false,
+      approvalId,
       reason: `权限不足：信任等级 ${senderInfo.trustLevel || 0} < ${_config.minTrustLevel}（CMD 命令需要更高信任等级）`,
       requiresApproval: false,
     };
@@ -203,8 +210,17 @@ function checkCommand(senderInfo = {}, command = '') {
   if (command.trim().startsWith('{') || command.trim().startsWith('[')) {
     try {
       const parsed = JSON.parse(command);
-      const t = (parsed && (parsed.type || parsed.command)) || '';
-      if (t) cmdName = String(t).toLowerCase().trim();
+      // [2026-11-11 若兰] 修复「格式断层」：remote-command 的信封形如
+      //   {sender:{...}, command:{type:'health',command:'health'}, signature:...}
+      //   原写法 parsed.type || parsed.command 取到的是**对象**（command 字段是对象），
+      //   String(object) === '[object Object]' → 永远匹配不上白名单，
+      //   于是「带签名的标准 JSON 命令」100% 被拦（实测 W-27 ① 复现）。
+      //   现在逐层取到字符串为止；非字符串 / 取不到 → 留空，回退文本首词匹配。
+      let t = parsed && (parsed.type != null ? parsed.type : parsed.command);
+      for (let i = 0; i < 3 && t && typeof t === 'object'; i++) {
+        t = t.type != null ? t.type : t.command;
+      }
+      if (typeof t === 'string' && t) cmdName = t.toLowerCase().trim();
     } catch { /* 非 JSON 或解析失败：回退文本首词匹配 */ }
   }
 
@@ -229,6 +245,7 @@ function checkCommand(senderInfo = {}, command = '') {
 
       return {
         allowed: false,
+        approvalId,
         reason: `禁止命令："${cmdName}" 在禁止列表中`,
         requiresApproval: false,
       };
@@ -249,6 +266,7 @@ function checkCommand(senderInfo = {}, command = '') {
 
     return {
       allowed: false,
+      approvalId,
       reason: `命令不在白名单中："${cmdName}"。允许的命令: ${_config.commandWhitelist.join(', ')}`,
       requiresApproval: false,
     };
@@ -266,7 +284,7 @@ function checkCommand(senderInfo = {}, command = '') {
       command,
       cmdName,
       senderInfo,
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       status: 'pending',
     });
 
@@ -292,12 +310,19 @@ function checkCommand(senderInfo = {}, command = '') {
     trustLevel: senderInfo.trustLevel,
   }, senderInfo.name, '', 'success');
 
+  execPolicy.auditDecision({
+    channel: 'cmd', approvalId, decision: 'allow', code: 'cmd_whitelist',
+    sender: (senderInfo && senderInfo.name) || null, command,
+    detail: `cmdName=${cmdName} trust=${senderInfo.trustLevel}`,
+  });
+
   return {
     allowed: true,
     reason: 'authorized',
     requiresApproval: false,
     sanitizedCmd: command,
     sandbox: _config.sandbox,
+    approvalId,
   };
 }
 

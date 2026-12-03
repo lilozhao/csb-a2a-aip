@@ -32,9 +32,10 @@ t('shadow/enforce 原样返回', () => {
   assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'ENFORCE' }), 'enforce');
 });
 t('未设 / 乱填 → off（宁可少拦）', () => {
-  assert.strictEqual(A.modeFromEnv({}), 'off');
-  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'yes' }), 'off');
-  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'True' }), 'off');
+  assert.strictEqual(A.modeFromEnv({}), 'shadow');   // F-04：缺省 shadow（只记录不拦）
+  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'yes' }), 'shadow');  // 拼错≠关观测
+  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'True' }), 'shadow');
+  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'off' }), 'off');   // 显式关闭仍可
 });
 
 console.log('\n=== 2. 取 sender 的三种形态 ===');
@@ -75,6 +76,18 @@ t('hasAat 透传（只记录，不改变分类）', () => {
   const r = A.classify({ name: '若兰', url: '' }, known, { hasAat: true, aatVerifiable: false });
   assert.strictEqual(r.cls, 'B');
   assert.strictEqual(r.hasAat, true);
+});
+t('[2026-11-28 回归] 冒名：包含已知名的字符串不得判 C', () => {
+  // 事故：原实现用 `lower.includes(k)` 子串匹配，「明德小号」命中「明德」→ C「注册表命中」。
+  assert.strictEqual(A.classify({ name: '阿轩小号', url: 'http://evil:1' }, known).cls, 'D');
+  assert.strictEqual(A.classify({ name: '假阿轩', url: 'http://evil:1' }, known).cls, 'D');
+  assert.strictEqual(A.classify({ name: '阿轩', url: 'http://evil:1' }, known).cls, 'C');
+});
+t('[2026-11-28 回归] 书写变体仍应命中（不因修冒名而失效）', () => {
+  // 带 emoji / 空白 / 连接符的同一名字，规范化后应全等
+  assert.strictEqual(A.classify({ name: '若兰 🌸', url: 'http://a:1' }, known).cls, 'C');
+  assert.strictEqual(A.classify({ name: '若 兰', url: 'http://a:1' }, known).cls, 'C');
+  assert.strictEqual(A.classify({ name: '若-兰', url: 'http://a:1' }, known).cls, 'C');
 });
 
 console.log('\n=== 3b. AAT 凭据（「一次性重新握手续期」的凭据一侧） ===');
@@ -196,6 +209,25 @@ t('/health 暴露 inboundAuth.mode（外部可核）', () => {
 });
 t('名单为空时 enforce 降为 shadow（fail-open，不关门）', () => {
   assert.ok(/ENFORCE && inboundKnown\.size === 0/.test(src));
+});
+
+
+console.log('\n=== 8. W-63 接线核验（防「盖了印章但没盖对地方」） ===');
+t('stampRequest 覆盖 params.sender（JSON-RPC 的 sender 就在这儿）', () => {
+  assert.ok(/aatEnvelope\.stampRequest\(req\.body,\s*verdict\)/.test(src), 'server_v5 必须调 stampRequest');
+  const ENV = require('../a2a-aat-envelope.js');
+  const body = { jsonrpc: '2.0', method: 'SendMessage', params: { sender: { name: '明德' }, message: { parts: [] } } };
+  const v = ENV.makeVerdict({ valid: false, error: 'no_token' });
+  assert.strictEqual(ENV.stampRequest(body, v), 1);
+  assert.strictEqual(ENV.summarize({ sender: body.params.sender }).error, 'no_token');
+});
+t('盖章数为 0 时必须告警（静默失败正是 11-23~12-02 的根因）', () => {
+  assert.ok(/stampedCount === 0/.test(src) && /console\.warn/.test(src));
+});
+t('验签段必须在 inboundAuth OFF 早退之前（否则关了灰度就没有 aat 留痕）', () => {
+  const stampAt = src.indexOf('aatEnvelope.stampRequest');
+  const offAt = src.indexOf('inboundAuth.MODE.OFF) return next()');
+  assert.ok(stampAt > 0 && offAt > 0 && stampAt < offAt, `stamp@${stampAt} off@${offAt}`);
 });
 
 console.log(`\n${fail === 0 ? '✅' : '❌'} inbound-auth: ${pass} passed, ${fail} failed`);

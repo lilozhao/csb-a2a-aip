@@ -224,7 +224,19 @@ test('🛡️ 过期 token → expired', () => {
 
 test('🛡️ ttl 为负（exp <= iat）→ invalid_exp（同样拒绝）', () => {
   withPinned(PEER.publicJwk, () => {
-    const token = forgedToken({ ttl: -10 });
+    // 2026-12-03：csb-security A-03 起 createAAT 直接拒 ttl<=0，没法再用它造非法 token。
+    // 手工签名造 exp <= iat，验证收件方独立把关（不依赖签发方守规矩）。
+    const now = Math.floor(Date.now() / 1000);
+    const header = { alg: 'EdDSA', typ: 'JWT' };
+    const payload = {
+      iss: PEER_ID, sub: PEER_ID, aud: MY_ID,
+      iat: now, exp: now - 10,
+      jti: `aat-negexp-${now}-${crypto.randomBytes(4).toString('hex')}`,
+      capabilities: ['a2a:send'],
+    };
+    const si = `${Buffer.from(JSON.stringify(header)).toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
+    const sig = crypto.sign(null, Buffer.from(si), PEER.privateKey);
+    const token = `${si}.${sig.toString('base64url')}`;
     const r = AAT.verifyInbound({ ...SENDER, aat: token }, { expectedAudience: MY_ID });
     assert.strictEqual(r.ok, false);
     assert.ok(['invalid_exp', 'expired'].includes(r.error), `error=${r.error}`);
@@ -308,7 +320,12 @@ test('audienceForUrl：config 命中的 host → <身份名>@<host>（不用 con
   const host = String(a.url).replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, '').toLowerCase();
   // 2026-10-26：接收侧 expectedAudience 取 identity 名，发送侧必须同源
   const identity = a.agentId || String(a.name || a.id).replace(/\s*[🌸🔧💼📜🧙🚤🦐🌿✨💧🌊🌟🎋🌱]\s*/gu, '').trim() || a.id;
-  assert.strictEqual(AAT.audienceForUrl(a.url), `${identity}@${host}`);
+  // [2026-11-29 修] agentId **可能已经是全名**（形如 `ruolan@172.28.0.214:3100`），
+  //   这时再拼一次 @host 就成了 `ruolan@host@host` —— 断言写死了「agentId 一定是裸名」，
+  //   于是**在装了实例的机器上恒红**（8 仓审查已点名此项）。
+  //   实现是对的（audienceForUrl 对全名原样返回），是断言没覆盖「全名」这一形态。
+  const expected = String(identity).includes('@') ? String(identity) : `${identity}@${host}`;
+  assert.strictEqual(AAT.audienceForUrl(a.url), expected);
 });
 
 test('audienceForUrl：键=ASCII、名=中文 → 取中文名（舟楫 audience_mismatch 回归）', () => {

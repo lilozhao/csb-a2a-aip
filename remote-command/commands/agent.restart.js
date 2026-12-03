@@ -14,6 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 白名单：允许执行重启的 Agent
 const ALLOWED_AGENTS = ['若兰', 'Ruolan'];
@@ -59,7 +60,7 @@ async function execute(params, context) {
 
     const backupFile = path.join(backupDir, `restart-${Date.now()}.json`);
     fs.writeFileSync(backupFile, JSON.stringify({
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       oldPid,
       requestedBy: senderName,
       reason: params?.reason || 'Manual restart'

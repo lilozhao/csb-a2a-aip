@@ -32,6 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const AAT_TTL = 300;              // 5 分钟
 const AAT_MAX_DRIFT = 300;        // iat 偏差上限
@@ -102,7 +103,7 @@ let _jtiLastWriteError = null;
 function _persistJti(jti, exp) {
   try {
     fs.mkdirSync(path.dirname(AAT_JTI_FILE), { recursive: true });
-    fs.appendFileSync(AAT_JTI_FILE, JSON.stringify({ jti, exp, at: new Date().toISOString() }) + '\n');
+    fs.appendFileSync(AAT_JTI_FILE, JSON.stringify({ jti, exp, at: cstNow() }) + '\n');
   } catch (e) {
     _jtiWriteFailures++;
     _jtiLastWriteError = e.message;
@@ -423,6 +424,11 @@ function findPinnedKeyByIssuer(iss) {
   return { ok: true, key, agentId: picked.entry.id || null, name: stripEmojiSafe(picked.entry.name) || null };
 }
 
+/** [W-63] 公钥指纹（委托给信封模块，单一实现，避免两处算法漂移） */
+function _kp(key) {
+  try { return require('./a2a-aat-envelope.js').keyFingerprint(key); } catch { return null; }
+}
+
 function stripEmojiSafe(s) {
   return (s || '').replace(/\s*[🌸🔧💼📜🧙🚤🦐🌿✨💧🌊🌟🎋🌱]\s*/gu, '').trim();
 }
@@ -542,7 +548,13 @@ function verifyInbound(sender, { expectedAudience } = {}) {
     // §3.6：拒绝必须带可执行下一步（Security v1.1.1）。
     // remediation 与 reason 分开两个字段，而不是缝进 reason —— 缝进去的话
     // 「对方读没读到下一步」就无法机械判定了（§3.6.1 要求它是个独立字段）。
-    return _reflect(r.error, _explain(r.error), { detail: r.detail });
+    // [W-63 2026-11-23] 失败也带指纹：失败若不带钥匙指纹，事后无法区分
+    //   「他换了钥匙」与「同一把钥匙但我这边配置错了」。
+    return {
+      ..._reflect(r.error, _explain(r.error), { detail: r.detail }),
+      issuer: r.payload ? r.payload.iss : iss,
+      keyFingerprint: _kp(pinned.key),
+    };
   }
 
   // 交叉核对：sender.url 若指向**另一个已固定公钥的 Agent**，说明「签名主体 ≠ 声称来源」→ 拒绝
@@ -566,6 +578,10 @@ function verifyInbound(sender, { expectedAudience } = {}) {
             + (mapped ? `（对应已固定 Agent: ${stripEmojiSafe(mapped.name)}）` : '')
             + ' —— 声称来源与签名身份不一致，拒绝',
         ),
+        // [2026-12-03] 失败分支一律带指纹：否则事后分不清「换了钥」还是「同一把钥我配错」。
+        //   bad_signature 分支早就带了，这条漏了 —— 12-03 探针实测 envelope 里 fingerprint=null 才发现。
+        issuer: r.payload ? r.payload.iss : iss,
+        keyFingerprint: _kp(pinned.key),
       };
     }
     console.warn(`[AAT] ℹ️ sender.url(${senderHost}) 是回环地址，不作为身份线索；按签名主体 ${r.payload.iss} 认定`);
@@ -577,6 +593,7 @@ function verifyInbound(sender, { expectedAudience } = {}) {
     trustLevel: 2,          // AAT 已验证：高于「无」，低于握手会话（握手含双向挑战）
     source: 'aat',
     matchedBy: 'aat',
+    keyFingerprint: _kp(pinned.key),   // [W-63] 认钥匙不认票：同一把 pin 的钥指纹恒定
     issuer: r.payload.iss,
     agentId: pinned.agentId,
     expiresAt: r.payload.exp,

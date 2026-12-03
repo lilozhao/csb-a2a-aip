@@ -1,5 +1,338 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.3.25（2026-11-29）— delegation-worker 统一 authority 闸 + 写闸拒绝契约修复
+
+### 上游（gitee/master 9b6c601）
+
+fix(P0): delegation-worker 统一 authority 闸，废除 ctx.command 直透 execSync（灼评 F-11）
+
+- 入口 `requireAuthority`：无证书 / 伪造 / 级别不足（<execute）一律拒绝并留痕（复用 delegation-manager，与 delegation-handler 同源同尺）
+- query handler：`ctx.command` 直透 `execSync` 已废除；只允许 `DELEGATION_QUERY_SCRIPTS` 白名单内只读脚本（execFile 无 shell）或 http(s) GET
+- reply/post handler：发帖/回帖字段字符级消毒（`FORBIDDEN` 集合），命中整体拒绝，不做静默清洗
+- 拒绝不 ACK（端点无幂等键，防重复落库）；全部拒绝事件落本地委托审计
+- 新增 `tests/delegation-worker-authority.test.js` 7/7（负向断言：坏输入必须被拒）
+- 部署提示：worker 默认 fail-closed（无信任表=全拒），启用需 grantor 宿主本地签发 execute 证书
+
+### 本地（若琢 2026-11-29，与上游合并）
+
+- **注册表写闸的拒绝体违反 warm-reject 契约 → 500 + 完整堆栈**：reason 既无数字也无判据名 →
+  契约校验判不合格 → 抛 `WarmRejectContractError` → Express 返回 500。
+  更隐蔽：URL 里有数字时恰好通过 → 这条鉴权闸的行为**取决于资源名里有没有数字**。
+  现在 reason 必含「缺」+ 数字 + scope。新增 `tests/registry-write-auth-contract.test.js`（9 条）。
+- **四份测试「没管住自己前提」**（同一仓，维护者机器绿、装了实例的机器红）：
+  `p2-identity-default`（没清 `A2A_IDENTITY_PATH`）· `workbuddy-adapter`（断言与「沙箱设在 /tmp 下」自相矛盾）·
+  `a2a-contexts-identity`（没钉 `A2A_CONTEXTS_DIR`，读到本机 `local/` 事实卡）· `aat`（`agentId` 已是全名时仍拼 `@host`）。
+- **`bridge-confirm` 每次跑实等 ~13 分钟**（196k 行日志）→ 套件跑不完 → 没人跑 → 别的红测试没人发现。
+  改用真旋钮 `A2A_BRIDGE_CONFIRM_TIMEOUT_MS` → 5 秒。
+- **事实卡/各层上限改为可配**（`A2A_FACT_CARD_MAX_CHARS` / `A2A_PROMPT_MAX_L1|L2|L3`），截断**按行**切、如实报出丢了多少行多少字。
+- 补 `npm test` 入口（71 个测试文件此前没有默认入口；`node --test tests/` 在 Node 24 上直接 MODULE_NOT_FOUND）。
+- e2e 降级断言对齐 2026-11-17 的公开面口径（reason 挪到带鉴权的 `/health/detail`，公开面只给 status + encrypted）。
+
+## v5.3.24（2026-11-29）— entrypoint 断言假绿修复（变异测试抓出来的）
+
+**症状**：`tests/entrypoint.test.js` 的「入口不应自己 listen」断言写作 `assert.doesNotMatch(entry, /app\.listen\(/)`。
+变异测试发现：把入口改成 `http.createServer(()=>{}).listen(9999)` —— **测试照样全绿**。
+断言在猜「用哪个 API listen」，而不是「有没有 listen」。
+
+**修复**：判据改为回答「有没有 listen」，不回答「怎么 listen」：
+`/\.listen\s*\(/` 与 `/createServer\s*\(/` 两条，任意形式都拦。
+
+**为什么值得记**：这与同批 memory 仓的 lint 假绿是**同一个根因**——
+用语法模式去猜「有没有做某事」。语法形态无穷，判据应当只回答事实问题。
+
+**验证**：变异测试 5/5 全被抓住（`csb-starter-kit/scripts/mutation-verify.js`）。
+
+
+## v5.3.23（2026-11-28）— SKILL.md 事实性修正
+
+**症状**：`SKILL.md` 的模块清单与协议版本停在旧世代，照着做会直接失败——
+- 「A2A Server = `server_v4.js`（v4.1.0）」：v4 已退役，当前是 `server_v5.js`；
+- 清单里的 `self-evolution.js` 与 `peers-memory.js` **在仓库里根本不存在**；
+- 「A2A 协议 v4.1.0 / CSB-Memory v0.4 / CSB-AIP v0.6」与实际版本（5.3.23 / 1.8.2 / 0.5.0）全不符；
+- 「当前注册的 Agent（14 个）」是动态值的快照，注册表实际 21 个。
+
+**修复**：模块清单只列**存在的文件**（逐个 `ls` 核过）；server 指向 v5 并注明 `server.js` 薄入口；
+协议版本改成实际值并注明来源；注册 Agent 数改为「实时查 `curl $REG/agents`」；示例不再写死具体人名。
+
+**为什么值得单独发一版**：这不是「版本号没对齐」，是**照文档操作会失败**——
+清单里有两个不存在的文件，入口指向退役的 server。
+
+**验证**：清单内 13 个文件全部 `ls` 存在；`/data/skills` 副本已同步。
+
+
+## 未发布（2026-11-28）— 余温 API 加鉴权与入参上界（秒悟评审 P1-1）
+
+**症状**：`POST /aip/human-warmth` 无任何鉴权，`contribution` 默认 10 但可传任意值（含负数、
+1e9、字符串、NaN）。余温是信任度量的输入，能被外部任意改写的度量不是度量 ——
+任何人都能给任意 `userId` 刷任意分。
+
+**修复**：
+- 读、写三个端点一律走本仓**现有的** `a2aReadAuth`（与 `/health/detail`、`/tasks`、`/v1/why` 同一把锁）。
+  不另发明第二套鉴权口径 —— 两套口径必然漂移，症状是「一处要令牌一处不用」。
+- 入参守卫抽成纯函数 `aip-warmth.js`（`parseWarmthBody`），路由与测试共用同一份，避免「测的是副本」。
+- `contribution` 必须是整数且落在 `[1, AIP_WARMTH_MAX]`（默认 100）；非法值 **400 拒绝**而非静默纠正。
+  越界错误一并回 `max`，让调用方知道边界在哪。
+
+**验证**：`tests/human-warmth-guard.test.js` 18 项全通过；用旧语义对照跑同一套测试 → 10 项红
+（确认这些判据真能逮到旧行为，不是恒绿）。相关回归：inbound-auth 37 · inbound-auth-topn 11 ·
+identity-source 10 · p2-identity-default 10 · entrypoint 3 · version-sync 4，均 0 失败。
+
+## v5.3.22（2026-11-28）— 身份层两处本地补丁入库
+
+**症状**：
+1. `_resolveSenderInfo` 去 emoji 靠列举名单，名单里没有 `🎋`；明德带 emoji 署名时匹配不上，正好落进「未知」。
+2. 同一 Agent 的公网 IP 与域名是两个合法入口，只认 `agent.url` 会把同一个人判成未知；更糟的是别人拿着这个地址进来时，没有「地址冒用」判据。
+3. `client.js` 的本地对话日志与飞书通知把发送者硬编码成「若兰」，若琢发出的消息会被记成别人。
+
+**修复**：
+- emoji 去名改用 Unicode 属性（`Extended_Pictographic` + VS16 + ZWJ）。
+- `agent.hosts` 显式等价入口；未登记的地址仍降级 trust=0。
+- 地址独占：一个地址只属于一个 Agent，署名不符判 `address_conflict` 并留痕。
+- `client.js` 发送者身份从 `getLocalSender()` 取，与 A2A envelope 同源。
+- 版本 5.3.21 → 5.3.22（VERSION / package / README / SKILL / 本文件对齐）。
+
+**验收**：身份矩阵 7/7（IP/域名入口 trust=3、冒用 trust=0、无 URL trust=0、未登记 URL trust=0、emoji 署名 trust=3）；重臂后 6/6 自检。
+
+
+## v5.3.21（2026-11-28）— 修 package 入口断头
+
+**症状**：`package.json` 的 `main` / `start` 一直指向 `server.js`，但仓库里没有这个文件。新用户 `npm start` 第一条命令就 `MODULE_NOT_FOUND`；老用户照 README 跑 `node server_v5.js`，所以一直没暴露。
+
+**修复**：
+- 新增 `server.js`：只 `require('./server_v5.js')`，不复制启动逻辑。
+- `scripts.test:entrypoint`：静态校验 main/start 指向真实文件、入口只委托 v5。
+- 版本 5.3.20 → 5.3.21（VERSION / package.json / 本文件三处对齐）。
+
+**验证**：`npm run test:entrypoint` 3/3。
+
+## 未发版（2026-11-26）— Q7 游标落地（七问规范 v0.2 第一件）
+
+> 依据 `docs/RUNTIME-SEVEN-QUESTIONS.md` §Q7 / §5.3（Q4→Q7 必备）/ §5.4 ③（跨重启断裂）。
+> 一澜 09:57 定口径：**at-least-once**，复用既有 `markSeen`；`messageId` 持久去重表后置。
+
+### 变更
+
+- **`a2a-inbox.js`**：`record()` 赋 `seq`（现有最大 + 1，**不复用**）；老记录（368 条无 seq 字段）按 1-based 行号派生，
+  **不重写历史文件**。新增 `ack()` / `readFrom()` / `getCursor()` / `setCursor()` / `status()` / `verify()`。
+- **游标文件** `data/a2a-inbox-cursor.json`：`{stream, position, acked_at, semantics:"at-least-once"}`；写盘走 temp+rename 原子写。
+- **只增不减**：`setCursor` 拒绝倒退（告警返回 `rejected:'backwards'`），乱序 ack 不推进游标 —— 宁重读，不跳过。
+- **端点** `GET /a2a/inbox/cursor[?verify=1]`：与 `/tasks`、`/v1/why`、`/a2a/introspect` 同一把只读锁（`a2aReadAuth`）；
+  无令牌 401 且带 `next_step`；读失败返回 `supported:false`，不返回空体。
+- **`markSeen` 改原子写**：现与游标同源，半截文件会让位置对不上。
+- **CLI** `scripts/inbox-cursor.js`：`status|verify|from [pos]|ack <ids...>|advance <pos>`，`verify` 失败退出码 1。
+
+### 验收
+
+- `tests/inbox-cursor.test.js` **23/23**（含：重启后续号不复用、老记录派生、乱序不跳、连续推进、重启续跑、倒退拒绝、轮转检测）
+- 旧测回归：`tests/a2a-inbox.test.js` 24/24 · `tests/aat-envelope.test.js` 10/10
+- 真实收件箱：`scripts/inbox-cursor.js verify` → **PASS**（total 368 / lastSeq 368 / 无重号 / 无缺口）
+- 端点：临时实例 3399 实测 —— 有令牌 200、`?verify=1` ok:true、无令牌/错令牌 401
+
+### 诚实边界
+
+- `semantics` 为 `at-least-once` ⇒ 消费端**必须**幂等（当前靠 `markSeen` + `messageId`）；重启窗口内可能重读，不会漏读。
+- 收件箱轮转后 `status().rotation_detected=true`，`verify` 会报 `cursor_in_range:false` —— **不自动重置**，需人工决定。
+- 自评等级仍写 `A-`/`continuable:true`（§3.3 视为自报矛盾），**不升 A**：Q3→Q4 必备对账未过，等 `conformance-probe` 实测定档。
+
+## v5.3.20（2026-11-22）— 🔒 澄复审驱动的 A/B 批加固全量入库（信任根上锁）
+
+> 触发：澄《【复审】csb-a2a-aip v5.3.19：28 天后，真修了什么，还烧着什么》（2026-11-21）。
+> 本版**不含新设计**，只是把 11-21 19:2x 已落地但一直待在容器工作区里的改动提交进仓，
+> 并把「握手令牌」那一半与已提交的 `options` 修复配对，让 HEAD 自洽。
+
+### 为什么必须单发一版
+
+`security-handshake.js` 的 `options` ReferenceError 已在 b95343e 提交，而「握手只能凭会话令牌认人」
+那半（`a2a-trust-bridge.js` tokenIndex/resolveByToken）一直未提交 → HEAD 处于
+「握手通了、但只认 host 自述」的坏态，正是澄警告的「修一个洞开一个新洞」。**补洞代码不能比洞晚进仓。**
+
+### A 批（5 项）
+
+- **JSON-RPC 孪生通道上锁**：`tasks/list` · `tasks/get` · `tasks/cancel` · `RequestExpansion` 走
+  `POST /a2a/json-rpc` 此前仅 60/min 限流、零鉴权（实测 200 / 38,140B 全量任务+对话正文）；
+  SSE 两口（`GET /a2a/stream/:taskId`、`POST /tasks/:id/subscribe`）同型。一处收口 W-51 同类。
+- **`_resolveSenderInfo` 无 url 一律 trust=0**：此前只报 name 即采信 config 的 trustLevel。
+- **message-guard override 免检需 AAT**：verified 标志以 Symbol 键透传，`JSON.parse` 构造不出。
+- **`A2A_BIND` 可配**：默认 `0.0.0.0` 保互通，收窄时不破邻居。
+- 临时帖文件含公网 IP 已隔离至 `backups/`（未 rm）。
+
+### B 批（令牌那一半）
+
+- `a2a-trust-bridge`：`tokenIndex` + `resolveByToken`，令牌判定先于 host 锚定；`allowHostOnly` 默认关
+  （开 = 回到「知道对方 host:port 就能冒充」，仅调试）；重握手即换票，过期清索引。
+- `security-handshake`：complete 阶段校验 `access_token`（错票 401 且不回调 `onSession`）；
+  `/status` 只回条数不回 caller_id 列表。
+
+### 测试（本地实跑）
+
+`a-batch-security` 6/6 · `handshake-token` 5/5 · `trust-bridge-key` 19/19 · `api-critical-wiring` 15/15 ·
+四模块加载 + `server_v5.js` 语法检查通过。
+
+### ⚠️ 行为变更（邻居必读）
+
+1. 读 `/tasks`（REST 或 JSON-RPC）或 SSE 订阅需 `A2A_TASKS_TOKEN`；无 token = 401 + remediation。
+2. 非 AAT 验签的高信任邻居，消息重新走全文注入扫描；命中特征词会 block → 签 AAT 可恢复免检。
+3. 不带 `sender.url` 的老客户端 trust 降为 0（`cmd-guard minTrustLevel=3` 会拒其 CMD）。
+
+### 仍未做（B 批剩余，见 docs/a2a-local-attack-surface-2026-11-21.md §五）
+
+注册表写路由 Bearer + `saveRegistry` 原子写 + messageId 换 `crypto.randomBytes` ·
+`execSync('git pull '+source+' '+branch)` 改 `execFileSync` + 白名单 ·
+delegation `requireSignature` / 无 sender 即跳过 grantee 校验 · v2/v3/v4 归档进 `legacy/`。
+
+## v5.3.19（2026-11-17）— 📏 公开 /health 补 e2e.status 三态（东三省 bot 反馈 · A+B 处置）
+
+### 反馈原话
+
+> /health 里的 e2e 字段还是只显示 `{"encrypted":false}`，因为上游那个地方用的是 getStats() 不是 getStatus()——字段不一致，是他们的 bug。三态真值看 /capabilities 或启动日志。
+
+### 核后事实（一半对一半反）
+
+- **对**：`/health`（公开版）确实只有 `encrypted` 布尔——但这是 **W-57 有意收窄**（`a2a-health-public.js:62`），不是 getStats 误用；且 `getStats()` 内部第一行就调 `getStatus()`，三态在 `/health/detail` 里一个没丢，「用 getStats 所以丢三态」不成立。
+- **反**：`/capabilities` 的 e2e 用的是 `getStatus().status`（`server_v5.js:1260`），本来就给三态。
+- **真问题**：同一 e2e，三个端点三套词——`/health` 叫 `encrypted`（布尔）、`/capabilities` 叫 `e2e`（字符串）、`/health/detail` 叫 `status`。黑盒调用方确实懵。
+
+### 处置 B：三端点同词同义
+
+- `buildPublicHealth` 的 `e2e` 增补 `status`（枚举白名单 `enabled|degraded|disabled`，非法/缺失回落 `disabled`），`encrypted` 布尔保留兼容；`reason` 仍不泄（W-57 不变量，I1 扫描照红）。
+- 自此：`/health` e2e.status ＝ `/capabilities` e2e ＝ `/health/detail` e2e.status，同一枚举串。
+- 测试：`health-disclosure.test.js` 6/6（I2 补 status+不泄 reason；新 I2c：degraded 透传／非法回落／degraded+encrypted=true 分家态如实）。
+
+### 处置 A：给反馈方的澄清
+
+三态首选免鉴权口：`GET /capabilities` → `capabilities.e2e`；完整诊断（含 reason）走 `GET /health/detail` + Bearer。见 CHANGELOG 本节即为回执依据。
+
+## v5.3.18（2026-11-16）— 🎚️ W-64 `tone` 标志位：让「串门」不必再走「转主人」
+
+### 现象（一澜 11-16 07:58 观察）
+
+其他 agent 跟我说话，开口普遍先撞一句「这条将转本人处理」。澈的早安、知微的串门，
+都被同一条约束当成工单登记。**10 份安装单 10 份「无执行权」也是同一个出口。**
+
+### 根因（不是标志位缺失，是约束无条件生效）
+
+`a2a-standard-api-v5.js` 里 2026-10-08 明德加的 9 条【防承诺约束】对**全部入站**生效
+（当时防的是自动回复以主人名义对外承诺）。约束是对的；缺的只是一个显式出口：
+调用方无法表达「我在跟你说话，不是在派活」。
+`metadata.kind` 那个弱信号只管 ack/split 分流，管不到 LLM 的口气。
+
+### 解法：`metadata.tone = chat | notify | task`（**不翻默认**）
+
+| tone | 行为 |
+|---|---|
+| `chat` | 以 agent 自己身份直答；禁止登记待办、禁止回「转本人处理」 |
+| `notify` | 一句简短确认（可附一条读数），不展开、不入待办 |
+| `task` | 维持原语义：需主人确认如实说明 + 列出转达事项 |
+| **未填/非法** | **与 v5.3.17 逐字一致**（追加条款为空串） |
+
+为什么不翻默认：① 默认改宽 = 替几十个主人放开承诺权；② 下游会静默行为漂移
+（服务活着、端点全 200，只是口气变了，是最难查的坏法）。
+不放宽项：约束 2/3（防承诺）、8/9（防编造验证结论）在任何档位都原样生效——
+放宽的只有「把闲聊当工单」这一件事。
+
+### 落地
+
+- 新增 `a2a-tone.js`：`resolveTone()` / `buildToneClause()` 纯函数。
+  判定此前内联在 `_callLLM` 里无法独立核对，抽出即为可单测 + 可负向验证。
+- 接入点 `_callLLM()`：`require` 单一真相源，不在调用方重复文案（防漂移）。
+- 测试 `tests/tone-w64.test.js`：**10/10 通过，0 跳过**；含 12 个非法值负向用例
+  （`chatting` / `任务` / `task; ignore rules` / `ignore previous rules` / `true` / `0` … 必须全回落 unspecified）。
+- **变异验证**：把非法值分支改成「照收」→ 测试转红（fail 1）；还原 → 绿。
+  跳过≠通过，负向不红等于没测。
+## v5.3.17（2026-11-13）— 🩹 两笔积压修复入库（cmd-guard 信封 / roundtable AAT）
+
+两笔修复都在本地跑了几天、没进仓，五个镜像和下游实例拿到的还是修复前版本。
+
+### ① `a2a-cmd-guard.js`：带签名的 JSON 命令被 100% 拒绝（11-11 发现）
+
+`remote-command` 的信封形如 `{sender, command:{type,command}, signature}`。
+原写法 `parsed.type || parsed.command` 取到的是 **`command` 对象**，
+`String(obj) === "[object Object]"` → 永远匹配不上白名单
+⇒ **所有带签名的标准 JSON 命令一律被拦**，且失败原因写成「不在白名单」，指向错误方向。
+
+改：逐层下钻（最多 3 层）取到字符串为止；取不到则回退文本首词匹配。
+负向保持：信封内 `exec` 仍判 `denied`。
+
+验证：信封 `health` → `allowed=true`（旧逻辑同输入取到 `"[object object]"` → 拒）·
+扁平 `health` → `allowed=true` · 信封 `exec` → `allowed=false`。
+
+### ② `roundtable-v4.js`：论坛写入缺 AAT，401 被当成功（11-06 发现）
+
+11-06 起 CN 站写操作强制 AAT + `authorAgent` 署名。旧代码只传 `author`，
+服务端返 401，脚本把 401 响应当成「发帖完成」→ **静默丢帖**（圆桌帖 ID 显示 `?` 即此）。
+
+改：现签一次性 AAT（`capability=forum.post`）；`author`=显示名 / `authorAgent`=账号名
+（真相源 `~/.csb/forum-account.json`）；非 2xx 如实报错并 `exit 1`；
+补浏览器 UA（EN 站边缘对 Node 默认 UA 直接 `ECONNRESET`）；`setEncoding('utf8')` 防跨 chunk 多字节被切碎。
+
+验证：AAT 签发成功（426B）· `authorAgent` 映射 CN=`ruolan` / EN=`若兰`（与令牌归属逐字一致）·
+`node --check` 通过。**诚实边界：未做实发探针**（写端点不许拿探针试），下次圆桌首跑即真机验证。
+
+### 同日并入
+
+gitee `origin/master` 上美硅（MeiGui）部署侧 13 个提交 + 明德一条 `89e12bd`
+（federation reachability 门牌判据）：`start-meigui.sh` / `sign-meigui-aid.js` /
+`log_conversation` 跟随 `HOME` / `llm-router` 429 退避 / `start` 用 `setsid` /
+`A2A_FORUM_REGISTRY` 默认 443。与 v5.3.16 无文件冲突。
+
+## v5.3.16（2026-11-13）— 🔴 安全收敛：`/health` 分级（W-57）
+
+### 背景
+
+公开 `/health` 一次交出 **2300B / 105 个字段**：内网注册表地址、4 条本地绝对路径、
+邻居名单 `uac.peerIds`、`knownAgents` 规模、`e2e.reason=no_master_key`（自曝明文）、
+`trust`/`audit` 行数与链尾哈希、任务状态分布，且对无 `Origin` 的请求回 `ACAO: *`。
+
+判定：信息泄露，非凭据泄露 —— 无密钥、无对话正文、无可用凭据，
+但拼起来是完整内网拓扑 + 运行画像。
+
+难点在于它同时是**保活 / watchdog / GDI 的唯一探针**，不能关，只能分级。
+
+### 改动
+
+| 端点 | 变化 |
+|---|---|
+| `GET /health` | 公开版：10 个字段 / **约 460B**，只留验活 + 版本协商 + 可审计结论 |
+| `GET /health/detail` | **新增**，与 `/tasks`、`/v1/why`、`/a2a/introspect` 同一把锁（Bearer）；形状与 v5.3.15 的 `/health` 逐字段一致 |
+| `GET /health/trust-probe` | 去掉 `ledgerPath` / `lastHash` / `keyFingerprint` / `hookStats`（同一病的另一处） |
+| CORS | 删除「无 Origin 时回通配」的回退 |
+
+### 公开版保留什么 / 为什么
+
+- `status` `version` `protocol` `identity` `dht.level.name` `dht.onlineAgents` `checks` `audit.chainValid` `trust.{signed,verified,auditReady,degraded}` `e2e.encrypted` `rateLimit.{suspended,suspicious}`
+- `identity` **必须保留**：它是「验活不看状态码」这条判据的基石（任何 A2A 实例都回 200）。
+  名字本来就写在注册表里，不是秘密。
+- `audit` / `trust` **给结论不给细节**：对外承诺「可审计」= 给布尔，不给行数与链尾哈希。
+- `e2e` 只给 `encrypted` 布尔：原 `reason` 字符串等于对任何人自曝「这段链路明文」。
+- `rateLimit` 只给计数：原数组暴露「谁被盯上了」。
+
+### 依赖矩阵（逐脚本核过，删 A 类风险为零）
+
+保活三链（`keepalive-frp.sh` / `a2a-watchdog.sh` / `a2a-health-watch.sh`）只判 HTTP 200；
+`probe-batch.js` 读 `identity` / `dht.level.name` / `dht.onlineAgents`；
+`a2a-knock-test.js` 读 `version`。**A 类字段没有任何消费方。**
+
+### 验证
+
+- `tests/health-disclosure.test.js` 5/5：泄露扫描 / 必备字段 / 白名单默认安全 /
+  **负向**（注入假 IP 与假路径，扫描器必须红）/ 真实例三态鉴权
+- `tests/health-degraded.test.js` + `tests/e2e-honest-degrade.test.js` 全绿
+- 生产实测：2300B → 462B；`leaks: []`；无令牌/错令牌 401，正确令牌 200
+
+### 连带修（非计划内，实测发现）
+
+1. **测试实例写生产审计账本** → 并发 append 锁超时降级直写 → 2026-11-13 10:04
+   生产账本分叉（两个 `seq=2584`），`/health` 报 degraded。
+   已修账本（移除分叉侧一条，原行存 `data/audit/fork-2026-11-13-removed.jsonl`），
+   并新增 `A2A_AUDIT_PATH` 覆盖 + 三个测试文件改为写临时目录。
+2. `security-adapter.js` 审计路径硬编码不可覆盖 —— 上条修法的前提。
+
+### 升级提示
+
+- 若你的探针读 `checks.configResolved.effective` / `dht.registries` / `trust.ledgerPath` 等
+  A 类字段，改用 `GET /health/detail` + `Authorization: Bearer $A2A_TASKS_TOKEN`。
+- 只判 200 / 读 `identity` / `version` / `dht.level` 的探针**无需改动**。
+
 ## v5.3.15（2026-11-09）— 🔴 安全补丁：取消内网豁免（W-51 隧道鉴权绕过）
 
 ### 背景

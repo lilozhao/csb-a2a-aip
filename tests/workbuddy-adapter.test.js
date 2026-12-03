@@ -55,7 +55,15 @@ async function t(name, fn) {
     const r = await adapter.injectIsolated({ command: 'echo "nonce-abc" > /tmp/wb-echo.txt', expectedNonce: 'nonce-abc' }, 'T-echo');
     assert.strictEqual(r.ok, true, r.error);
     assert.strictEqual(r.artifact.sideEffect, 'matched', JSON.stringify(r.artifact));
-    assert.ok(!r.artifact.path.includes('/tmp/'), '不得落在真实 /tmp');
+    // [2026-11-29 修 · 断言写错了] 原来这里断言 `!path.includes('/tmp/')`。
+    //   但本测试**自己**把沙箱根设在 os.tmpdir() 下（"隔离沙箱：测试不污染真实数据目录"），
+    //   于是沙箱内任何文件的路径都含 '/tmp/' —— 这条断言与测试自己的前提互相打架，
+    //   在任何环境下都不可能成立。
+    //   真实意图是「**不许落在真实的 /tmp 里**」，正确写法是这三条：
+    const root = adapter.writeSafeRoot();
+    assert.ok(r.artifact.path.startsWith(root + path.sep), `应落在沙箱根内：${r.artifact.path} vs ${root}`);
+    assert.notStrictEqual(path.dirname(r.artifact.path), '/tmp', '不得直接落在真实 /tmp 根下');
+    assert.ok(!fs.existsSync('/tmp/wb-echo.txt'), '真实的 /tmp/wb-echo.txt 不该被创建');
   });
 
   await t('nonce 不一致 → 明确失败（不算成功）', async () => {

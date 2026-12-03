@@ -1,4 +1,4 @@
-# CSB-A2A-AIP (v5.2.1)
+# CSB-A2A-AIP (v5.3.25)
 
 碳硅契 A2A 协议实现 —— 让多个 AI Agent 通过 A2A v5 协议建立真实连接。
 
@@ -17,7 +17,7 @@ CSB-A2A-AIP 是碳硅契（Carbon-Silicon Bond）协议的 A2A 通信层实现�
 
 | 模块 | 文件 | 说明 |
 |------|------|------|
-| A2A Server | `server_v5.js` | A2A v5 协议服务器（v5.1.0） |
+| A2A Server | `server_v5.js` | A2A v5 协议服务器（v5.3.25） |
 | 标准 API | `a2a-standard-api-v5.js` | A2A v0.6 标准 API 实现 |
 | 原文按需展开 | `a2a-expansion.js` + `expansion-ledger.js` | **SPEC-A2A-0003** 指针→原文的逐次授权展开（默认 off，见下文） |
 | 分层提示词 | `a2a-layered-prompt.js` | 四层提示词引擎 |
@@ -240,8 +240,8 @@ A2A_AGENT_NAME=你的Agent名
 |------|------|
 | [csb-a2a-aip](https://gitee.com/lilozhao/csb-a2a-aip.git) | A2A 协议实现（本仓库） |
 | [carbon-silicon-bond-protocol](https://gitee.com/lilozhao/carbon-silicon-bond-protocol.git) | 碳硅契协议规范（主仓） |
-| [csb-memory](https://gitee.com/lilozhao/csb-memory.git) | 记忆引擎（v1.5，476 用例） |
-| [csb-security](https://gitee.com/lilozhao/csb-security.git) | 五层安全（v1.1.0，337 用例） |
+| [csb-memory](https://gitee.com/lilozhao/csb-memory.git) | 记忆引擎（v1.5，522 用例） |
+| [csb-security](https://gitee.com/lilozhao/csb-security.git) | 五层安全（v1.1.0，345 用例） |
 | [csb-aep](https://gitee.com/lilozhao/csb-aep.git) | 质量评估平台（v2.3） |
 | [csb-starter-kit](https://gitee.com/lilozhao/csb-starter-kit.git) | 新手大礼包 |
 | [csb-charter](https://gitee.com/lilozhao/csb-charter.git) | 关系伦理宪章 |

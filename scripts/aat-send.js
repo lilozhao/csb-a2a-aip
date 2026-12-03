@@ -19,7 +19,7 @@
  *     · --dry 只打印 token 与声明，不发送（带外核验用）
  *
  * 用法：
- *   node scripts/aat-send.js <目标URL> "<消息>" [--aud <对方agent_id>] [--dry]
+ *   node scripts/aat-send.js <目标URL> "<消息>" [--aud <对方agent_id>] [--ttl 秒] [--dry]
  *   node scripts/aat-send.js --check <目标URL>            # 只检查能否签发
  *   node scripts/aat-send.js --verify <token> --aud <本实例agent_id>   # 验别人的 token
  *
@@ -49,6 +49,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--aud') out.flags.aud = argv[++i];
+    else if (a === '--ttl') out.flags.ttl = parseInt(argv[++i], 10);
     else if (a === '--dry') out.flags.dry = true;
     else if (a === '--check') out.flags.check = true;
     else if (a === '--file') out.flags.file = argv[++i];
@@ -131,7 +132,7 @@ async function main() {
     process.exit(3);
   }
 
-  const sign = aat.sign({ audience: res.aud });
+  const sign = aat.sign({ audience: res.aud, ttl: flags.ttl || undefined });
   if (!sign.ok) { console.error(`❌ 签发失败: ${sign.reason}`); process.exit(1); }
   const payload = JSON.parse(Buffer.from(sign.token.split('.')[1], 'base64url').toString('utf8'));
 

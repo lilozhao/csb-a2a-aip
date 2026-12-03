@@ -16,6 +16,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const LEVELS = ['blocked', 'limited', 'collab', 'intimate', 'self'];
 const DEFAULT_LEVEL = 'limited';
@@ -57,7 +58,7 @@ function createConnectionStore({ dataDir, log = () => {} } = {}) {
     } catch (e) { log('WARN', 'connections 读取失败：', e.message); return { subject_id: subject, updated_at: null, rows: {} }; }
   }
   function save(subject, db) {
-    db.subject_id = subject; db.updated_at = new Date().toISOString();
+    db.subject_id = subject; db.updated_at = cstNow();
     fs.writeFileSync(fileOf(subject), JSON.stringify(db, null, 2));
     return db;
   }
@@ -92,7 +93,7 @@ function createConnectionStore({ dataDir, log = () => {} } = {}) {
       source: o.source === 'auto' ? 'auto' : 'manual',
       evidence: o.evidence || null,
       history: prev ? (prev.history || []) : [],
-      updated_at: new Date().toISOString()
+      updated_at: cstNow()
     };
     row.history.push({ at: row.updated_at, from, to: o.level, by: o.by || subject, why: o.why || null, sig: o.sig || null });
     db.rows[peer] = row;

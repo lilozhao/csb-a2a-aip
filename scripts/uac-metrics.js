@@ -22,6 +22,7 @@ const path = require('path');
 const fs = require('fs');
 const tk = require(path.join(__dirname, '..', 'a2a-uac-toolkit.js'));
 const obs = require(path.join(__dirname, '..', 'a2a-uac-observability.js'));
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const arg = (n, d = null) => { const i = process.argv.indexOf(n); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const has = (n) => process.argv.includes(n);
@@ -31,8 +32,8 @@ let from = arg('--since', null), to = arg('--until', null);
 if (!from && !to && days) {
   const n = parseInt(days, 10);
   if (!Number.isFinite(n) || n <= 0) { console.error('❌ --days 需为正整数'); process.exit(2); }
-  to = new Date().toISOString().slice(0, 10);
-  from = new Date(Date.now() - (n - 1) * 86400000).toISOString().slice(0, 10);
+  to = cstNow().slice(0, 10);
+  from = businessDayOf(Date.now() - (n - 1) * 86400000);   // CST-01
 }
 
 const polPath = path.resolve(arg('--policy', path.join(__dirname, '..', 'config', 'bridge-uac-policy.json')));
@@ -42,7 +43,7 @@ const led = obs.readLedger({ ledgerPath: arg('--ledger', null) });
 const m = obs.computeMetrics(led.entries, { from, to, policy });
 
 const out = {
-  generatedAt: new Date().toISOString(),
+  generatedAt: cstNow(),
   ledgerPath: led.ledgerPath,
   ledgerExists: led.exists,
   ledgerEntries: led.entries.length,

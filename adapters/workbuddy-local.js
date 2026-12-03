@@ -35,6 +35,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const HERE = __dirname;
 const REPO = path.join(HERE, '..');
@@ -242,7 +243,7 @@ function deliverConfirmRequest(req) {
     delegator: req.delegator,
     summary: req.summary,
     deadlineAt: req.deadlineAt,
-    requestedAt: req.at || new Date().toISOString(),
+    requestedAt: req.at || cstNow(),
     decision: 'pending',
     by: null,
   };
@@ -251,7 +252,7 @@ function deliverConfirmRequest(req) {
     const logDir = path.join(REPO, 'logs');
     ensureDir(logDir);
     fs.appendFileSync(path.join(logDir, 'bridge-confirm.log'),
-      `[${new Date().toISOString()}] PENDING ${req.taskId} scope=${req.scope} from=${req.delegator} :: ${String(req.summary).slice(0, 160)}\n`, 'utf8');
+      `[${cstNow()}] PENDING ${req.taskId} scope=${req.scope} from=${req.delegator} :: ${String(req.summary).slice(0, 160)}\n`, 'utf8');
   } catch (_) { /* 日志可选 */ }
   return p;
 }
@@ -267,7 +268,7 @@ function resolveConfirm(taskId, decision, by = '宿主用户') {
   const rec = readJsonSafe(p) || { taskId, decision: 'pending' };
   rec.decision = decision === 'approve' ? 'approve' : 'decline';
   rec.by = by;
-  rec.decidedAt = new Date().toISOString();
+  rec.decidedAt = cstNow();
   fs.writeFileSync(p, JSON.stringify(rec, null, 2), 'utf8');
   return rec;
 }
@@ -283,7 +284,7 @@ async function invokeTool(url, token, { tool, action, args } = {}) {
       delegator: args?.to || 'unknown',
       summary: args?.message || '',
       deadlineAt: args?.deadlineAt || null,
-      at: new Date().toISOString(),
+      at: cstNow(),
     });
     return { ok: true, delivered: 'workbuddy-host-file', path: confirmRecordPath(taskId) };
   }

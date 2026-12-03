@@ -11,6 +11,7 @@
  */
 'use strict';
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 /** 拒绝码（R2/R6/R8/R9） */
 const CODE = {
@@ -127,7 +128,7 @@ function projectView(rawValue, scope = {}) {
 
 /** 结构化拒绝（R6）：写账本，不静默 */
 function denyWithReason(code, reason, ledger) {
-  const rec = { action: 'expansion.denied', code, reason, ts: new Date().toISOString() };
+  const rec = { action: 'expansion.denied', code, reason, ts: cstNow() };
   if (typeof ledger === 'function') { try { ledger(rec); } catch (_) {} }
   return { state: 'denied', code, reason };
 }
@@ -136,7 +137,7 @@ function denyWithReason(code, reason, ledger) {
 const BREACH_KINDS = ['breach', 'boundary-cross', 'unauthorized-action', 'privacy-boundary'];
 function securityException(event, auditor) {
   if (!event || !BREACH_KINDS.includes(event.kind)) return { triggered: false };
-  const rec = { action: 'expansion.security_audit', kind: event.kind, ts: new Date().toISOString() };
+  const rec = { action: 'expansion.security_audit', kind: event.kind, ts: cstNow() };
   if (typeof auditor === 'function') { try { auditor(rec); } catch (_) {} }
   return { triggered: true, record: rec };
 }

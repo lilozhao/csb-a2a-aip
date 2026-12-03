@@ -23,9 +23,10 @@ const fs = require('fs');
 const { logConversation }         = require('./log_conversation');
 const { TaskStore }               = require('./a2a-task-store.js');
 const { A2AStandardAPI }          = require('./a2a-standard-api-v5.js');
-const inbox                       = require('./a2a-inbox.js');
-const { makeChatNotifyHandler }   = require('./a2a-chat-notify.js');
+const inbox                       = require('./a2a-inbox.js');const { makeChatNotifyHandler }   = require('./a2a-chat-notify.js');
 const securityAdapter = require('./security-adapter.js');
+// [2026-11-28 修 P1] 余温入参守卫抽成纯函数：路由与测试共用同一份，避免「测的是副本」
+const { parseWarmthBody } = require('./aip-warmth.js');
 const { E2EEncryption, createEncryptionMiddleware } = securityAdapter;
 const { MetricsCollector, traceMiddleware, collectSystemMetrics } = require('./a2a-observability.js');
 const { DHTColdStartManager, DEGRADATION_LEVEL } = require('./a2a-dht-coldstart.js');
@@ -547,9 +548,13 @@ app.use((req, res, next) => {
   const allowed = ['http://localhost:19089', 'http://127.0.0.1:19089', 'http://localhost:3000'];
   if (allowed.includes(origin)) {
     res.header('Access-Control-Allow-Origin', origin);
-  } else if (!origin || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
-    res.header('Access-Control-Allow-Origin', origin || '*');
+  } else if (origin && (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1'))) {
+    res.header('Access-Control-Allow-Origin', origin);
   }
+  // [2026-11-13 W-57] 删掉 `origin || '*'` 的回退：无 Origin 的请求（curl / 服务端探针）
+  //   本来就不参与 CORS，回 `*` 只是给任何抓包的人一个「这端点欢迎跨域」的信号。
+  //   诚实边界：这条**不是**真的 CORS 漏洞 —— 带 Origin 的非白名单来源此前也拿不到 ACAO，
+  //   浏览器侧一直读不到。改的是「对外宣称的形状」，别把它当成修了一个可利用洞。
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, A2A-Version, X-Trace-Id');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
@@ -788,19 +793,44 @@ if (aipIntegration) {
   mountOnInboundPaths(aipMessageHook);
 
   // === 人类用户余温 API (v0.5.2) ===
+  // [2026-11-28 修 P1 · 秒悟评审第 1 条]
+  //   原实现：POST 无任何鉴权、`contribution` 不设上下限，谁都能给任意 userId
+  //   刷任意分（包括负数、1e9、字符串、NaN）——「余温」是信任度量的输入，
+  //   可被外部任意改写的度量不是度量，是许愿池。
+  //   处置：① 读写一律走本仓现有的 a2aReadAuth（与 /health/detail、/tasks、/v1/why 同一把锁），
+  //            **不另发明第二套鉴权口径** —— 两套口径一定会漂移；
+  //         ② contribution 强制整数并夹在 [1, WARMTH_MAX]（默认 100），非法值直接 400 而非静默纠正。
+  const WARMTH_MAX = (() => {
+    const n = Number(process.env.AIP_WARMTH_MAX);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 100;
+  })();
+  const warmthAuth = (req, res, action) => {
+    if (a2aReadAuth(req)) return true;
+    res.status(401).json({
+      error: 'auth_required',
+      reason: `${action} 与 /health/detail 同口径：需 Bearer 令牌`,
+      next_step: '在请求头加 Authorization: Bearer <A2A_TASKS_TOKEN> 后重试',
+      _warm: true, // 温暖拒绝标记：让 warm-reject-selfcheck 认出这是有 next_step 的出口
+    });
+    return false;
+  };
+
   app.post('/aip/human-warmth', (req, res) => {
-    const { userId, userName, contribution = 10 } = req.body || {};
-    if (!userId) return res.status(400).json({ error: 'userId required' });
-    aipIntegration.recordHumanInteraction(userId, userName || '', contribution);
-    res.json({ ok: true, userId, contribution });
+    if (!warmthAuth(req, res, 'POST /aip/human-warmth')) return;
+    const v = parseWarmthBody(req.body, { max: WARMTH_MAX });
+    if (!v.ok) return res.status(v.status).json({ error: v.error, got: v.got, max: v.max });
+    aipIntegration.recordHumanInteraction(v.userId, v.userName, v.contribution);
+    res.json({ ok: true, userId: v.userId, contribution: v.contribution });
   });
 
   app.get('/aip/human-warmth', (req, res) => {
+    if (!warmthAuth(req, res, 'GET /aip/human-warmth')) return;
     const records = aipIntegration.getHumanWarmthRecords();
     res.json({ records, config: {} });
   });
 
   app.get('/aip/human-warmth/:userId', (req, res) => {
+    if (!warmthAuth(req, res, 'GET /aip/human-warmth/:userId')) return;
     const key = `human:${req.params.userId}`;
     const adapter = aipIntegration.getAdapter();
     const record = adapter?.warmthTracker?.get(key);
@@ -830,36 +860,121 @@ if (inboundAuthMode !== inboundAuth.MODE.OFF) {
 }
 const inboundAuthHook = (req, res, next) => {
   try {
-    if (inboundAuthMode === inboundAuth.MODE.OFF) return next();
-    const sender = inboundAuth.extractSender(req.body, req.headers);
-    // AAT 验签（P0-5 第二段 · 「一次性重新握手续期」的凭据一侧）
-    //   B 类不是靠白名单放行，而是靠**一次真凭据**转正：对方重签 AAT 后，
-    //   后续调用带 X-CSB-AAT → 验过即 C（密码学身份，强于名称+出处）。
-    //   验不了（本实例 agent_id 缺失/库不可用）不算对方的错 → 标 aatUnverifiable，不判 B。
-    let aatVerified = false, aatVerifiable = null, aatError = null;
-    if (sender.aat) {
-      try {
-        const aat = require('./a2a-aat.js');
-        const self = aat.getSelf();
-        if (!self.ok) {
-          aatVerifiable = false;
-          aatError = self.reason || 'self_agent_id_unavailable';
-        } else {
-          const r = aat.verifyInbound({ ...sender, aat: sender.aat }, { expectedAudience: self.agentId });
-          aatVerifiable = true;
-          aatVerified = r.ok === true;
-          if (!r.ok) aatError = r.error || 'verify_failed';
-        }
-      } catch (e) {
-        aatVerifiable = false;
-        aatError = `aat_lib_error:${e.message}`;
+    // ══════════════════════════════════════════════════════════════════
+    // [B 批 · 2026-11-21] 会话令牌透传（握手信任的唯一凭据）
+    //   放在 mode 判定之前：即使 inbound-auth 关闭，令牌也要能到达
+    //   _resolveSenderInfo / trust-bridge，否则「握手信任」又会退化成 host 自述。
+    //   令牌本身即证明（须与签发的票逐字节相符），故允许客户端放在 header 或 sender 内。
+    // ══════════════════════════════════════════════════════════════════
+    const sessToken = req.headers['x-a2a-session-token'];
+    if (sessToken) {
+      const s = req.body?.sender;
+      if (s && typeof s === 'object' && !s.session_token) s.session_token = sessToken;
+      for (const md of [
+        req.body?.params?.metadata,
+        req.body?.params?.message?.metadata,
+        req.body?.params?.configuration?.metadata,
+        req.body?.metadata,
+      ]) {
+        if (md && typeof md === 'object' && !md.session_token) md.session_token = sessToken;
+      }
+      // READ 路径（REST /message:send、/message:stream）不带 params，
+      // 其 metadata 是 handler 内现拼的 { sender } —— 由 API 层从 req 取。
+      if (req.body && typeof req.body === 'object' && !req.body.session_token) {
+        req.body.session_token = sessToken;
       }
     }
+    const sender = inboundAuth.extractSender(req.body, req.headers);
+    // ══════════════════════════════════════════════════════════════════
+    // [W-63 · 2026-11-23] 验签结论**无条件**落信封 —— 与 inbound-auth 灰度开关解耦。
+    //   为什么必须移到 OFF 早退之前：A2A_INBOUND_AUTH_MODE 默认 off，
+    //   若验签只在 shadow/enforce 下跑，就永远不会有 `aat:{valid,fingerprint}` 落账，
+    //   而 W-63 要治的正是「这条消息到底是谁发的」这件事 —— 它不该被灰度开关绑架。
+    //   本段只留痕，不参与放行/拦截判断。
+    // ══════════════════════════════════════════════════════════════════
+    const aatEnvelope = require('./a2a-aat-envelope.js');
+    let aatVerified = false, aatVerifiable = null, aatError = null;
+    {
+      let verdict;
+      if (!sender.aat) {
+        verdict = aatEnvelope.makeVerdict({ valid: false, error: 'no_token' });
+      } else {
+        try {
+          const aat = require('./a2a-aat.js');
+          const self = aat.getSelf();
+          if (!self.ok) {
+            aatVerifiable = false;
+            aatError = self.reason || 'self_agent_id_unavailable';
+            verdict = aatEnvelope.makeVerdict({ valid: false, token: sender.aat, error: aatError });
+          } else {
+            const r = aat.verifyInbound({ ...sender, aat: sender.aat }, { expectedAudience: self.agentId });
+            aatVerifiable = true;
+            aatVerified = r.ok === true;
+            if (!r.ok) aatError = r.error || 'verify_failed';
+            verdict = aatEnvelope.makeVerdict({
+              valid: aatVerified,
+              token: sender.aat,
+              issuer: r.issuer || null,
+              agentId: r.agentId || null,
+              error: aatError,
+              // a2a-aat.js 返回的已是**指纹**，直接透传 —— 不可再当 key 二次哈希
+              fingerprint: r.keyFingerprint || null,
+            });
+          }
+        } catch (e) {
+          aatVerifiable = false;
+          aatError = `aat_lib_error:${e.message}`;
+          verdict = aatEnvelope.makeVerdict({ valid: false, token: sender.aat, error: aatError });
+        }
+      }
+      req.aatVerdict = verdict;
+      // [2026-12-03 · W-63 补洞] 原实现逐个盖 mdCandidates + req.body.sender，
+      //   漏了 `params.sender` —— 而 JSON-RPC 的 sender 恰恰在那儿。
+      //   _sendMessage() 现拼 taskMetadata 时只展开 params.sender，
+      //   于是 Symbol 键没跟着走，11-23~12-02 的 94 条入站全落 no_verdict。
+      //   改用 stampRequest 一次性覆盖 extractSender 的所有取源顺序。
+      //   返回值 0 = 无处可盖，必须显式警告 —— 静默失败正是这次的根因。
+      const stampedCount = aatEnvelope.stampRequest(req.body, verdict);
+      req.aatStampedCount = stampedCount;
+      if (stampedCount === 0) {
+        console.warn(`[W-63] ⚠️ 验签结论无处可盖（path=${req.path}）→ 信封将记 no_verdict`);
+      }
+      // 兜底：_sendMessage() 只在 params.sender 存在时才把它放进 taskMetadata；
+      //   若对方把 sender 放在 body 顶层（JSON-RPC 也允许），直接挂到 params.sender 上。
+      if (req.body?.params && !req.body.params.sender && req.body?.sender && typeof req.body.sender === 'object') {
+        req.body.params.sender = req.body.sender;
+      }
+    }
+    if (inboundAuthMode === inboundAuth.MODE.OFF) return next();
     const c = inboundAuth.classify(sender, inboundKnown, { aatVerified, aatVerifiable, aatError, hasAat: !!sender.aat });
-    // 名单为空（注册表没读到）时，enforce 一律降为 shadow：
-    //   宁可少拦，不可把「我们看不见名单」变成「把所有人关在门外」。
-    const effMode = (inboundAuthMode === inboundAuth.MODE.ENFORCE && inboundKnown.size === 0)
-      ? inboundAuth.MODE.SHADOW : inboundAuthMode;
+    // ══════════════════════════════════════════════════════════════════
+    // [A 批 · 2026-11-21] 澄复审 P1-2：验签结论必须能传到下游（message-guard /
+    //   cmd-guard / 委托信任），否则「以 AAT 为前提」就只是一句注释。
+    //   用 Symbol 键透传：客户端 JSON 造不出 Symbol，无法伪造免检资格。
+    // ══════════════════════════════════════════════════════════════════
+    if (aatVerified) {
+      const { AAT_VERIFIED } = require('./a2a-verified-flag.js');
+      const mdCandidates = [
+        req.body?.params?.metadata,
+        req.body?.params?.message?.metadata,
+        req.body?.params?.configuration?.metadata,
+        req.body?.metadata,
+      ];
+      for (const md of mdCandidates) {
+        if (md && typeof md === 'object') md[AAT_VERIFIED] = true;
+      }
+    }
+    // [F-04 / 2026-12-02] 名单为空时**不再**从 enforce 降级为 shadow（评审 P1）。
+    //   旧注释写「宁可少拦」——但那等于：只要注册表读不到，严格模式自动退回放行。
+    //   从「我们看不见名单」推出「那就放行」是 fail-open；正确方向是 fail-closed：
+    //   既然开了 enforce 却拿不到名单，就不能假装自己在enforce。
+    //   处理：仍按 enforce 判定（A/B 拦），并在响应头与 /health 标 degraded，
+    //   让"名单读不到"这件事**可见**，而不是悄悄变成放行。
+    const listUnavailable = inboundAuthMode === inboundAuth.MODE.ENFORCE && inboundKnown.size === 0;
+    const effMode = inboundAuthMode;
+    if (listUnavailable) {
+      res.setHeader('X-Inbound-Auth', 'enforce-no-list');
+    }
     const d = inboundAuth.decide(c, effMode);
     if (d.record) {
       // [2026-11-08 若兰] vantage：经 frp 隧道的调用来源在 A2A 层看来是本机，
@@ -998,10 +1113,15 @@ try {
 //   视图逻辑在 a2a-uac-health.js（纯函数，有单测）；此处只做接线。
 //   缘起：阿轩侧的这两个自检面是**本地未提交改动**，共享仓缺失 → 标准操作单不可移植。
 const uacHealth = require('./a2a-uac-health');
+// [2026-11-13 W-57] /health 公开视图（纯函数，单测锁「故意造错会红」）
+const { buildPublicHealth } = require('./a2a-health-public');
 // [2026-09-18] 信任证据自检：/health 的 `trust` 段 + /health/trust-probe 探针。
 //   缘起：舟楫部署后 data/trust/trust-evidence.jsonl 未落盘 —— 免确认"可审计"只成立一半。
 //   外部只读侧要能核"账本在不在 + 最后一条什么时候"。
 const trustEvidenceModule = require('./a2a-trust-evidence');
+// [A-28 / 2026-12-02] 证据账本是否装配 —— /health 要能报，而不是只有一行 console.warn。
+//   这里按「模块可用 + 装配处已注入 recordEvidence」判定；装配失败会在下方 try 里置 false。
+let _evidenceWired = Boolean(trustEvidenceModule && typeof trustEvidenceModule.delegateCompleted === 'function');
 function trustHealthSection() {
   try { return trustEvidenceModule.ledgerHealth(); }
   catch (e) { return { error: e.message, probeEndpoint: '/health/trust-probe' }; }
@@ -1073,15 +1193,105 @@ app.get('/health', (req, res) => {
     },
   };
 
+  // ══════════════════════════════════════════════════════════════════
+  // [F-08 / F-09 / A-28 · 2026-12-02] /health 判据补全（评审 P1）
+  //
+  //   原 degradedReason 只收三项（配置/注册表/审计链）。后果：一个
+  //   「有密钥但出站明文 + 入站不鉴权 + 限流没挂」的实例照样报 status:"ok"。
+  //   这正是本仓自己反复批评的假绿，只是从「硬编码 ok」挪到了「判据不全」。
+  //   现在把三项补进来，并且每项都给出可机械核对的字段（不是散文）。
+  // ══════════════════════════════════════════════════════════════════
+  const e2eCheck = (() => {
+    try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
+  })();
+  checks.e2e = {
+    ok: e2eCheck.state === 'enabled',
+    state: e2eCheck.state || 'unknown',
+    hint: e2eCheck.state === 'enabled' ? null
+      : (e2eCheck.state === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
+  };
+  checks.inboundAuth = {
+    ok: inboundAuthMode === inboundAuth.MODE.ENFORCE,
+    mode: inboundAuthMode,
+    hint: inboundAuthMode === inboundAuth.MODE.ENFORCE ? null
+      : '入站不校验调用者身份（A2A_INBOUND_AUTH_MODE=shadow/off）',
+  };
+  checks.rateLimiter = (() => {
+    try {
+      const st = rateLimiter.getStats();
+      const buckets = st.buckets != null ? st.buckets : st.totalBuckets;
+      return { ok: buckets !== 0 && st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
+    } catch (e) { return { ok: false, hint: `限流未挂载：${e.message}` }; }
+  })();
+  // [F-09] csb-security 缺失是静默降级：握手端点不挂载、异常检测返回 null，
+  //   但此前 /health 里没有任何字段。现在给 source / mounted 两项。
+  checks.security = (() => {
+    try {
+      const { getSecurityStatus } = require('./security-adapter');
+      const st = typeof getSecurityStatus === 'function' ? getSecurityStatus() : null;
+      if (!st) return { ok: null, note: 'security-adapter 未提供状态' };
+      return { ok: st.handshakeMounted === true, source: st.source, handshakeMounted: st.handshakeMounted, anomalyEnabled: st.anomalyEnabled };
+    } catch (e) { return { ok: false, source: 'unavailable', handshakeMounted: false, hint: `csb-security 不可用：${e.message}` }; }
+  })();
+  // [A-28] 证据账本未装配 → 信任等级会恒停 L0，但此前只有一行 console.warn。
+  checks.trustEvidence = {
+    ok: _evidenceWired === true,
+    wired: _evidenceWired === true,
+    hint: _evidenceWired === true ? null : '证据账本未装配：信任等级不会增长（recordEvidence 未注入）',
+  };
+
   let status = 'ok';
   let degradedReason = [];
   if (!checks.configResolved.ok) { status = 'degraded'; degradedReason.push('registry 配置未解析'); }
   if (!checks.registryReachable.ok) { status = 'degraded'; degradedReason.push(`注册表不可达（onlineAgents=0, DHT=${dhtLevel}）`); }
+  // F-08：三项判据落地。`inboundAuth` 在 enforce 之外一律计入 degraded ——
+  //   这与「默认 shadow」并存是故意的：默认值不等于健康值，观察期就该显示 degraded。
+  if (!checks.e2e.ok) { status = 'degraded'; degradedReason.push(`E2E ${checks.e2e.state}`); }
+  if (!checks.inboundAuth.ok) { status = 'degraded'; degradedReason.push(`入站鉴权 ${checks.inboundAuth.mode}（未 enforce）`); }
+  if (!checks.rateLimiter.ok) { status = 'degraded'; degradedReason.push(`限流${checks.rateLimiter.hint || '不可用'}`); }
+  if (checks.security && checks.security.ok === false) {
+    status = 'degraded';
+    degradedReason.push(`csb-security ${checks.security.source || 'unavailable'}（握手未挂载）`);
+  }
+  if (!checks.trustEvidence.ok) { status = 'degraded'; degradedReason.push('证据账本未装配（信任等级恒 L0）'); }
+  // [F-07] 任务持久化写失败 → 状态只在内存，重启即丢。此前是空 catch，无人知晓。
+  const taskStats = taskStore.getStats();
+  checks.taskPersistence = {
+    ok: !(taskStats.persistence && taskStats.persistence.saveFailures > 0),
+    saveFailures: taskStats.persistence ? taskStats.persistence.saveFailures : null,
+    path: taskStats.persistence ? taskStats.persistence.path : null,
+    hint: taskStats.persistence && taskStats.persistence.saveFailures > 0
+      ? `写盘失败 ${taskStats.persistence.saveFailures} 次：${taskStats.persistence.lastSaveError}` : null,
+  };
+  if (!checks.taskPersistence.ok) { status = 'degraded'; degradedReason.push(`任务持久化失败（${checks.taskPersistence.saveFailures} 次）`); }
   // [2026-11-02 P0-0] 审计不可验 → 也算 degraded：对外承诺「可审计」的凭据没了
   const auditStatus = auditHealthSection();
   if (!auditStatus.chainValid) { status = 'degraded'; degradedReason.push(`审计链${auditStatus.reason || '不可验'}`); }
 
-  res.json({
+  // [2026-11-13 W-57] 公开版 /health 收敛（一澜 09:55 拍板：方案 A + 局部 C）。
+  //
+  // 起因：公开 /health 一次交出 2300B / 105 个字段 —— 内网注册表地址、4 条本地绝对路径、
+  //   邻居名单（uac.peerIds）、knownAgents 规模、`e2e.reason=no_master_key`（自曝明文）、
+  //   trust/audit 行数与链尾哈希、任务状态分布，且对无 Origin 请求回 `ACAO: *`。
+  //   它同时是保活 / watchdog / GDI 的**唯一探针**，所以不能关，只能分级。
+  //
+  // 依赖矩阵（逐脚本核过，见 docs/w57-health-disclosure-plan-2026-11-13.md §五）：
+  //   保活三链只判 HTTP 200；probe-batch.js 读 identity / dht.level.name / dht.onlineAgents；
+  //   a2a-knock-test.js 读 version。**A 类字段没有任何消费方** → 删除风险为零。
+  //
+  // 判据（可机械核对）：公开版不含任何 IPv4 字面量、任何绝对路径、任何邻居名字；
+  //   仍含 status/version/protocol/identity/dht.level.name。详细版须 Bearer 令牌。
+  const e2eStats = e2eManager.getStats();
+  const rateStats = rateLimiter.getStats();
+  const trustStats = trustHealthSection();
+  const uacStats = uacHealth.uacHealthSnapshot(process.env, {
+    assembled: _uacRuntime.assembled,
+    error: _uacRuntime.error,
+    guardWarned: _uacGuardWarned,
+  });
+
+  // 详细版（鉴权）：保持 W-57 前的完整形状，一项不少 —— 诊断能力不因收敛而丢失。
+  const detail = {
     status,
     ...(degradedReason.length ? { degradedReason: degradedReason.join('; ') } : {}),
     checks,
@@ -1090,18 +1300,15 @@ app.get('/health', (req, res) => {
     identity: identity.name,
     uptime: Math.floor(process.uptime()),
     dht: dhtStatus,
-    e2e: e2eManager.getStats(),
-    rateLimit: rateLimiter.getStats(),
+    e2e: e2eStats,
+    rateLimit: rateStats,
     tasks: taskStore.getStats(),
-    trust: trustHealthSection(),
+    trust: trustStats,
     audit: auditStatus,
-    uac: uacHealth.uacHealthSnapshot(process.env, {
-      assembled: _uacRuntime.assembled,
-      error: _uacRuntime.error,
-      guardWarned: _uacGuardWarned,
-    }),
+    uac: uacStats,
     // [2026-11-02 P0-5] 入站鉴权灰度状态：mode 与「记录没记录」都要能外部核。
     //   只报状态，不在 /health 里读日志（无 IO，保持 /health 便宜）。
+    //   [2026-11-13 W-57] 整段移入详细版，字段不动（P0-5 11-16 到点要改 `mode` 语义，避免两次改同一处）。
     inboundAuth: {
       mode: inboundAuthMode,
       knownAgents: inboundKnown.size,
@@ -1112,7 +1319,35 @@ app.get('/health', (req, res) => {
           ? 'shadow：只记不打回，观察期至 2026-11-16'
           : 'enforce：A/B 类返回 401'),
     },
-  });
+  };
+  _healthDetail = detail;
+
+  // 公开版：白名单式逐字段挑（不是删字段）—— 默认安全，将来给 detail 加字段不会自动泄出去。
+  //   视图逻辑在 a2a-health-public.js（纯函数，有单测锁「故意造错会红」）。
+  res.json(buildPublicHealth(detail));
+});
+
+// [2026-11-13 W-57] 详细版：与 /tasks、/v1/why、/a2a/introspect **同一把锁**（a2aReadAuth）。
+//   不另发明第二套鉴权口径 —— 两套口径一定会漂移，漂移的表现是「一处要令牌、一处不用」。
+let _healthDetail = null;
+app.get('/health/detail', (req, res) => {
+  if (!a2aReadAuth(req)) {
+    try {
+      const { warmReject, CODES } = require('./warm-reject');
+      return res.status(401).json(warmReject({
+        code: CODES.AUTH_REQUIRED,
+        reason: '详细健康数据与 /tasks 同口径：一律需 Bearer 令牌，本请求未携带有效令牌（401）',
+        next_step: '在请求头加 Authorization: Bearer <A2A_TASKS_TOKEN>（向本实例主人私下索取）后重试；只验活请用公开 /health',
+        agent: req.headers['x-agent-id'] || 'unknown',
+        action: 'GET /health/detail',
+        request_id: req.headers['x-request-id'] || null,
+      }));
+    } catch (e) {
+      return res.status(401).json({ error: 'auth_required', _warm: false, reason: '鉴权未通过', next_step: '加 Bearer 令牌后重试' });
+    }
+  }
+  if (!_healthDetail) return res.status(503).json({ error: 'detail_not_ready' });
+  res.json(_healthDetail);
 });
 
 // [2026-09-18] UAC 自检探针：**无 UAC 信封时必须 fail-safe**（hit:false, reason=no_uac）
@@ -1123,10 +1358,18 @@ app.get('/health/uac-probe', (req, res) => {
 
 // [2026-09-18] 信任证据自检探针：账本在不在 / 几条 / 最后一条时间
 //   ok=true 仅当账本文件存在且至少一条 —— "免确认可审计"的硬前提。
+// [2026-11-13 W-57] 推己及人：本探针也挂公开（无鉴权），此前会把 `ledgerPath`
+//   （绝对路径 + 用户名）与 `lastHash` / `keyFingerprint` 一并交出去 —— 与刚修好的
+//   `/health` 是**同一个病**。修一处不修同类，等于没修。
+//   保留：exists / entries / lastEntryAt / stale / signed / verified / auditReady / degraded / ok / reason
+//   —— 「账本在不在、最后一条什么时候」这个对外可核能力一点不丢。
+const TRUST_PROBE_PRIVATE = ['ledgerPath', 'lastHash', 'keyFingerprint', 'hookStats', 'pathSource'];
 app.get('/health/trust-probe', (req, res) => {
   const h = trustHealthSection();
+  const pub = { ...h };
+  for (const k of TRUST_PROBE_PRIVATE) delete pub[k];
   res.json({
-    ...h,
+    ...pub,
     ok: !!h.exists && (h.entries || 0) > 0 && !h.readError,
     reason: h.readError ? 'ledger_unreadable' : (h.exists ? ((h.entries || 0) > 0 ? 'ledger_present' : 'ledger_empty') : 'ledger_missing'),
   });
@@ -1184,6 +1427,45 @@ try {
 } catch(e) {
   console.warn('[A2A] ⚠️ introspect 加载失败:', e.message);
 }
+
+// [Q7 · 2026-11-26] 游标端点：让「处理到哪了」**能被问到**。
+//   规范依据 docs/RUNTIME-SEVEN-QUESTIONS.md §Q7 / §5.3 Q4→Q7 / §5.4 ③。
+//   鉴权与 /tasks、/v1/why、/a2a/introspect 同一把锁（a2aReadAuth）——
+//   游标暴露消费进度，等价于暴露消息处理量，不能裸奔。
+//   默认只回状态（便宜、无 IO 放大）；?verify=1 才跑 §5.4 ③ 的机器判据。
+app.get('/a2a/inbox/cursor', (req, res) => {
+  if (!a2aReadAuth(req)) {
+    try {
+      const { warmReject, CODES } = require('./warm-reject');
+      return res.status(401).json(warmReject({
+        code: CODES.AUTH_REQUIRED,
+        reason: '游标端点与 /tasks 同口径：一律需 Bearer 令牌，本请求未携带有效令牌（401）',
+        next_step: '请求头加 Authorization: Bearer <A2A_TASKS_TOKEN>（向本实例主人私下索取）后重试',
+        agent: req.headers['x-agent-id'] || 'unknown',
+        action: 'GET /a2a/inbox/cursor',
+        request_id: req.headers['x-request-id'] || null,
+      }));
+    } catch (e) {
+      return res.status(401).json({ ok: false, error: 'unauthorized', _warm: false, reason: '鉴权未通过', next_step: '加 Bearer 令牌后重试', action: 'GET /a2a/inbox/cursor' });
+    }
+  }
+  try {
+    const out = { ok: true, q7: { position: 'inbox-cursor', ...inbox.status() } };
+    if (req.query && (req.query.verify === '1' || req.query.verify === 'true')) {
+      const v = inbox.verify();
+      out.q7.verify = v;
+      out.ok = v.ok;
+    }
+    res.json(out);
+  } catch (e) {
+    // 缺位必须显式（§四）：不返回空体，也不冒充正常
+    res.status(500).json({
+      ok: false,
+      q7: { position: 'inbox-cursor', supported: false, reason: 'cursor_read_error' },
+      error: e.message,
+    });
+  }
+});
 
 // Agent 列表 (A2A-026 支持)
 app.get('/agents', async (req, res) => {
@@ -1312,8 +1594,18 @@ const shutdown = async () => {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-const server = app.listen(port, async () => {
+// ══════════════════════════════════════════════════════════════════
+// [A 批 · 2026-11-21] 澄复审 P0-A 附带项：app.listen(port) 不指定地址 = 默认
+//   绑 0.0.0.0，容器里意味着**所有 docker 网络**（实测 172.28.0.x 与 172.18.0.2）都能打。
+//   现支持 A2A_BIND 显式指定监听地址；**默认保持 0.0.0.0 不变**——
+//   本机注册表里有 7 个邻居不在 172.28 网段（192.168.0.x / 192.168.65.x），
+//   贸然绑单网卡会拆掉 A2A 互通（可用性回归比暴露面更难被发现）。
+//   想收窄就设 A2A_BIND=172.28.0.214（只服务本 docker 网络）。
+// ══════════════════════════════════════════════════════════════════
+const BIND_HOST = process.env.A2A_BIND || '0.0.0.0';
+const server = app.listen(port, BIND_HOST, async () => {
   console.log(`  ✅ 服务已启动: http://localhost:${port}/health`);
+  console.log(`  🔌 监听地址: ${BIND_HOST}:${port}${BIND_HOST === '0.0.0.0' ? '（全接口 · 想收窄设 A2A_BIND）' : ''}`);
   console.log(`  ✅ 指标端点:   http://localhost:${port}/metrics`);
   // 启动向注册表的自动注册 + 心跳
   startHeartbeatLoop();

@@ -16,6 +16,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const REGISTRIES_FILE = path.join(__dirname, 'bridge-registries.json');
 const COMMUNITY_URL = 'https://csbc.lilozkzy.top';
@@ -146,7 +147,7 @@ async function main() {
   console.log('═══════════════════════════════════');
   console.log('  🔍 A2A 注册表发现器');
   console.log('═══════════════════════════════════');
-  console.log(`⏰ ${new Date().toISOString()}`);
+  console.log(`⏰ ${cstNow()}`);
   
   // 1. 从社区发现
   const candidates = await discoverFromCommunity();
@@ -176,7 +177,7 @@ async function main() {
       console.log(`   ✅ 有效！${result.agentCount} 个 Agent: ${result.agents.join(', ')}`);
       data.discovered.push({
         url: candidate.url,
-        discoveredAt: new Date().toISOString(),
+        discoveredAt: cstNow(),
         source: candidate.source,
         agentCount: result.agentCount,
       });
@@ -185,7 +186,7 @@ async function main() {
       console.log(`   ❌ 无效: ${result.reason}`);
       data.blocked.push({
         url: candidate.url,
-        blockedAt: new Date().toISOString(),
+        blockedAt: cstNow(),
         reason: result.reason,
       });
     }

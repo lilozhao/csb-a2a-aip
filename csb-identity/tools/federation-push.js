@@ -24,6 +24,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const S = require(path.join(__dirname, '..', 'core.js'));
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 function arg(name, dflt = null) {
   const a = process.argv.slice(2); const i = a.indexOf('--' + name);
@@ -58,7 +59,7 @@ function jcsSha(obj) {
   // ⚠️ aid 必须是**源侧收到的原对象**：公网用 JSON.stringify(unsigned) 验签（非 JCS），
   //    字段顺序参与验签。这里原样透传，禁止重建/补字段。
   const snapshot = {
-    generated_at: new Date().toISOString(),
+    generated_at: cstNow(),
     source_url_hint: arg('from-url', null),
     identities: identities.map(r => ({
       aid: r.aid,                                  // 原样
@@ -75,7 +76,7 @@ function jcsSha(obj) {
 
   const privateKey = crypto.createPrivateKey(fs.readFileSync(keyFile, 'utf8'));
   const nonce = crypto.randomBytes(12).toString('hex');
-  const timestamp = new Date().toISOString();
+  const timestamp = cstNow();
   const sha = jcsSha(snapshot);
   const payload = { action: 'federation.ingest', source, snapshot_sha256: sha, timestamp, nonce };
   const sig = crypto.sign(null, Buffer.from(S.jcs(payload)), privateKey).toString('base64');

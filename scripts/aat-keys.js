@@ -34,6 +34,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const ROOT = path.join(__dirname, '..');
 // AAT_KEYS_LOCAL：允许测试指向副本。默认仍是生产文件。
@@ -252,11 +253,11 @@ function cmdPin(argv) {
       {
         fingerprint: existingFp,
         publicKey: typeof existing === 'string' ? JSON.parse(existing) : existing,
-        retiredAt: new Date().toISOString(),
+        retiredAt: cstNow(),
         reason: reason || null,
       },
     ];
-    entry.keyRotatedAt = new Date().toISOString();
+    entry.keyRotatedAt = cstNow();
     console.log('🔄 声明轮换：旧公钥已移入 aidKeyHistory（未删除，撤旧钥需另行决定）');
     console.log(`   旧指纹: ${existingFp}`);
     if (reason) console.log(`   原因  : ${reason}`);

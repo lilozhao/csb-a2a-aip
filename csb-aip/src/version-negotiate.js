@@ -1,3 +1,4 @@
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 /**
  * csb-aip/version-negotiate.js
  * 版本协商模块 — A/B Agent 握手时的版本对齐
@@ -60,7 +61,7 @@ function createVersionOffer(agentId) {
     agentId,
     aip: [...PROTOCOL_VERSIONS.aip],
     csb: [...PROTOCOL_VERSIONS.csb],
-    timestamp: new Date().toISOString()
+    timestamp: cstNow()
   };
 }
 
