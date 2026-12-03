@@ -895,15 +895,6 @@ const inboundAuthHook = (req, res, next) => {
     const aatEnvelope = require('./a2a-aat-envelope.js');
     let aatVerified = false, aatVerifiable = null, aatError = null;
     {
-      const mdCandidates = [
-        req.body?.params?.metadata,
-        req.body?.params?.message?.metadata,
-        req.body?.params?.configuration?.metadata,
-        req.body?.metadata,
-        // REST 入口（/message:send、/message:stream）是 **平铺 body**，没有 params 包一层
-        req.body?.message?.metadata,
-        req.body?.configuration?.metadata,
-      ].filter((md) => md && typeof md === 'object');
       let verdict;
       if (!sender.aat) {
         verdict = aatEnvelope.makeVerdict({ valid: false, error: 'no_token' });
@@ -937,11 +928,21 @@ const inboundAuthHook = (req, res, next) => {
         }
       }
       req.aatVerdict = verdict;
-      for (const md of mdCandidates) aatEnvelope.stamp(md, verdict);
-      // REST 入口会现拼 restMeta={sender:req.body.sender}（新对象，不继承 body 的 metadata），
-      // 故结论必须同时盖在 sender 对象上 —— 否则 REST 路径的信封里永远没有 aat。
-      if (req.body?.sender && typeof req.body.sender === 'object') {
-        aatEnvelope.stamp(req.body.sender, verdict);
+      // [2026-12-03 · W-63 补洞] 原实现逐个盖 mdCandidates + req.body.sender，
+      //   漏了 `params.sender` —— 而 JSON-RPC 的 sender 恰恰在那儿。
+      //   _sendMessage() 现拼 taskMetadata 时只展开 params.sender，
+      //   于是 Symbol 键没跟着走，11-23~12-02 的 94 条入站全落 no_verdict。
+      //   改用 stampRequest 一次性覆盖 extractSender 的所有取源顺序。
+      //   返回值 0 = 无处可盖，必须显式警告 —— 静默失败正是这次的根因。
+      const stampedCount = aatEnvelope.stampRequest(req.body, verdict);
+      req.aatStampedCount = stampedCount;
+      if (stampedCount === 0) {
+        console.warn(`[W-63] ⚠️ 验签结论无处可盖（path=${req.path}）→ 信封将记 no_verdict`);
+      }
+      // 兜底：_sendMessage() 只在 params.sender 存在时才把它放进 taskMetadata；
+      //   若对方把 sender 放在 body 顶层（JSON-RPC 也允许），直接挂到 params.sender 上。
+      if (req.body?.params && !req.body.params.sender && req.body?.sender && typeof req.body.sender === 'object') {
+        req.body.params.sender = req.body.sender;
       }
     }
     if (inboundAuthMode === inboundAuth.MODE.OFF) return next();
