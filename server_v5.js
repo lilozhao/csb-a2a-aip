@@ -296,6 +296,8 @@ const auditLogger = securityAdapter.createAuditLogger();
 
 // 异常检测（Phase 3）: 限流拒绝→failure / 成功→success，告警→console+可选飞书
 const anomalyDetector = securityAdapter.createAnomalyDetector();
+// 2026-12-04: 同上 —— 异常检测器已创建即回报运行态，避免 /health 的 anomalyEnabled 永远为 false。
+securityAdapter.markAnomalyEnabled(!!anomalyDetector);
 
 const e2eManager = new E2EEncryption({
   masterKey: process.env.A2A_ENCRYPTION_KEY || null,
@@ -724,8 +726,14 @@ if (securityAdapter.source === 'csb-security' && handshakeAIDPath && handshakeKe
     }));
     console.log(`[A2A] ✅ 对等握手端点已启用: /a2a/handshake (${calleeAID.agent_id})`);
     console.log(`[A2A]    allowedScopes: [${allowedScopes.join(', ')}]`);
+    // 2026-12-04: 挂载成功后必须回报运行态 —— 否则 /health 的 checks.security.ok
+    //   永远为 false（_runtime.handshakeMounted 从未被置位），/health 会一直挂一条
+    //   假告警「csb-security csb-security（握手未挂载）」，而端点其实是挂着的。
+    //   判据：日志有「对等握手端点已启用」而 /health 说未挂载 = 状态位没回报。
+    securityAdapter.markHandshakeMounted(true);
   } catch (e) {
     console.warn('[A2A] ⚠️ 握手端点启用失败（AID/密钥配置错误）:', e.message);
+    securityAdapter.markHandshakeMounted(false);
   }
 } else {
   console.log('[A2A] ℹ️  对等握手端点未启用（需 A2A_SECURITY_HANDSHAKE_AID + A2A_SECURITY_HANDSHAKE_KEY）');
@@ -1204,11 +1212,15 @@ app.get('/health', (req, res) => {
   const e2eCheck = (() => {
     try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
   })();
+  // 2026-12-04: 字段名错配 —— csb-security 的 getStats() 返回 `status`（enabled/degraded/disabled），
+  //   这里读的是 `state` ⇒ 恒为 undefined ⇒ /health 永远显示「E2E unknown」。
+  //   判据：日志里明明有 e2e.status=disabled，/health 却说 unknown ⇒ 读错了字段。
+  const e2eState = e2eCheck.state || e2eCheck.status || 'unknown';
   checks.e2e = {
-    ok: e2eCheck.state === 'enabled',
-    state: e2eCheck.state || 'unknown',
-    hint: e2eCheck.state === 'enabled' ? null
-      : (e2eCheck.state === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
+    ok: e2eState === 'enabled',
+    state: e2eState,
+    hint: e2eState === 'enabled' ? null
+      : (e2eState === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
   };
   checks.inboundAuth = {
     ok: inboundAuthMode === inboundAuth.MODE.ENFORCE,
@@ -1220,7 +1232,12 @@ app.get('/health', (req, res) => {
     try {
       const st = rateLimiter.getStats();
       const buckets = st.buckets != null ? st.buckets : st.totalBuckets;
-      return { ok: buckets !== 0 && st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
+      // 2026-12-04: 原判据 `buckets !== 0` 把「当前无流量」当成「限流未挂载」——
+      //   重启后 /health 第一次被调用时桶数必然为 0 → /health 报假降级「限流不可用」。
+      //   判据改为「装配即可用」：拿到 stats 且未被显式禁用。
+      //   桶数只作为运行态读数输出，不再参与健康判定。
+      const enabled = st.enabled !== false;
+      return { ok: enabled, buckets: buckets == null ? null : buckets, enabled, hint: enabled ? null : '限流已禁用' };
     } catch (e) { return { ok: false, hint: `限流未挂载：${e.message}` }; }
   })();
   // [F-09] csb-security 缺失是静默降级：握手端点不挂载、异常检测返回 null，
