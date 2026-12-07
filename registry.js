@@ -469,7 +469,12 @@ app.post('/register', (req, res) => {
     // 之后就能用自己的私钥签出合法心跳，验签形同虚设。必须同一道闸。
     const newPubX = publicKey && publicKey.x ? String(publicKey.x) : null;
     const prevPubX = prev.publicKey && prev.publicKey.x ? String(prev.publicKey.x) : null;
-    const keyChanged = newPubX !== null && newPubX !== prevPubX;
+    // ⚠️ 首次登记（prev 为 null）必须放行，否则所有老条目升级时都会被判成「换钥」而 403 ——
+    // 部署时 21 个 Agent 一个都上不来。只拦「已有公钥被替换」这一种。
+    const keyChanged = newPubX !== null && prevPubX !== null && newPubX !== prevPubX;
+    if (newPubX !== null && prevPubX === null) {
+      console.log(`[A2A] 🔑 首次登记公钥: ${name} x=${newPubX.slice(0, 8)}…（此后更换需 admin token）`);
+    }
 
     if ((addressChanged || keyChanged) && WRITE_AUTH_MODE !== 'off' && !adminTokenOk(req)) {
       if (WRITE_AUTH_MODE === 'enforce') {

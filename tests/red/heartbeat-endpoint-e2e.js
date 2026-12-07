@@ -242,6 +242,16 @@ async function lastHeartbeat() {
       assert.strictEqual(r.body.code, 'bad_public_key');
     });
 
+    // 这条是给部署铺路的：老条目本来没有公钥，升级后第一次带公钥注册，
+    // 不能被「更换公钥」那道闸拦下 —— 否则 21 个 Agent 一个都上不来。
+    await t('enforce：首次登记公钥放行（地址未变，不算换钥）', async () => {
+      const first = await jpost('/register', { name: '老条目', host: HOST, port: 3122 });
+      assert.strictEqual(first.status, 200, `首次注册失败 ${first.status}`);
+      const second = await jpost('/register', { name: '老条目', host: HOST, port: 3122, publicKey: pub });
+      assert.strictEqual(second.status, 200, `补公钥被误拦 ${second.status} ${JSON.stringify(second.body)}`);
+      assert.ok(second.body.agent.publicKey && second.body.agent.publicKey.x, '公钥没存上');
+    });
+
     await stopRegistry(child);
 
     // ── shadow 模式：验但不拦 ──
