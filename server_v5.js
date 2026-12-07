@@ -63,6 +63,7 @@ try { knownAgents = JSON.parse(fs.readFileSync(path.join(__dirname, 'known-agent
 // [明澈 P2「身份不许有默认值」· 2026-10-02] 身份名与文件统一走 a2a-identity（A2A_AGENT_NAME 优先，
 //   CDP_NAME 兼容回退，缺失/不一致均拒绝启动）。identity 文件的其余字段照旧使用。
 const { resolveIdentity } = require('./a2a-identity');
+const heartbeatSig = require('./a2a-heartbeat-sig');
 let resolved;
 try {
   resolved = resolveIdentity();
@@ -140,6 +141,15 @@ async function registerToRegistry() {
       throw new Error('[registerToRegistry] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
     const extras = aipIntegration ? (aipIntegration.getAdapter()?.getRegistrationExtras() || {}) : {};
+    // 注册即登记公钥（心跳验签用）。拿不到私钥就传 undefined，
+    // 由注册表保留原值/置 null —— 不编造公钥。
+    let publicKey;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (self.ok) publicKey = heartbeatSig.publicJwkFromPrivate(self.privateKey);
+    } catch (e) {
+      console.warn('[A2A] ⚠️ 注册时取公钥失败（心跳验签将不可用）:', e.message);
+    }
     const body = JSON.stringify({
       name: identity.name,
       host: publicHost,
@@ -151,6 +161,7 @@ async function registerToRegistry() {
       skills: identity.skills || [],
       capabilities: identity.capabilities || { chat: true, vision: true, voice: true, selfie: true },
       memory_topics: identity.memory_topics || [],
+      ...(publicKey ? { publicKey } : {}),
       ...extras,
     });
     const url = new URL(REGISTRY_URL);
@@ -189,7 +200,26 @@ async function sendHeartbeat() {
     if (!publicHost) {
       throw new Error('[sendHeartbeat] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
-    const body = JSON.stringify({ name: identity.name, host: publicHost, port: parseInt(port) });
+    const portNum = parseInt(port);
+
+    // 心跳签名（六步 conformance ⑤）：让注册表能证明「是他本人报的到」。
+    // 拿不到私钥时**不降级成裸心跳**——降级等于把自己锁死在不及格状态，
+    // 而且会在灰度 enforce 后被踢下线却看不出原因。宁可发不出去并报错。
+    let sigFields;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (!self.ok) throw new Error(self.reason);
+      // CST-01：一律 +08:00，不用 toISOString（那会日切到 UTC）
+      const ts = require('./lib/a2a-cst').cstIso();
+      const payload = { name: identity.name, ts, host: publicHost, port: portNum };
+      const s = heartbeatSig.signHeartbeat(payload, self.privateKey);
+      sigFields = { ts, ...s };
+    } catch (e) {
+      console.error('[A2A] ⛔ 心跳签名失败，本次不发送（不降级为无签名）:', e.message);
+      return;
+    }
+
+    const body = JSON.stringify({ name: identity.name, host: publicHost, port: portNum, ...sigFields });
     const url = new URL(REGISTRY_URL);
     return new Promise((resolve, reject) => {
       const req = (url.protocol === 'https:' ? https : http).request(url.origin + '/heartbeat', {
