@@ -106,7 +106,8 @@ test('P0-⑦ 子不得活过父（expires_at > trust.expiresAt）', () => {
   const { dm, trust } = makeDm(NOW + 2 * HOUR);
   const v = valid(dm, cert(trust, { issued_at: NOW - HOUR, expires_at: NOW + 3 * HOUR }));
   assert.equal(v.valid, false);
-  assert.match(v.reason, /超出父信任条目/);
+  assert.match(v.reason, /晚于本地信任条目|超出父信任条目/);
+  assert.equal(v.code, 'root_time_extended');
 });
 
 test('P0-⑧ 有效期超上限（maxAuthorityTtlMs）必须拒', () => {

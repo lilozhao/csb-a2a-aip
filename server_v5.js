@@ -229,7 +229,25 @@ async function sendHeartbeat() {
         let data = '';
         res.setEncoding('utf8');   // [10-25] 逐 chunk 解码会把跨界多字节字符切成 U+FFFD
         res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve(data));
+        res.on('end', () => {
+          // 自愈：注册表说「没登记我的公钥」时补注册。
+          //
+          // 为什么必须在这里补，而不是等 verifyRegistration()：
+          //   后者只检查「名字在不在名录」。下面这条时序会让它永远看不出问题 ——
+          //     ① Agent 先升级并注册到**旧**注册表 → publicKey 被丢弃（旧代码不认这个字段）
+          //     ② 注册表随后升级 → 名录里仍然有这个名字 → verifyRegistration() 返回 true
+          //     ③ 于是永远不会补注册 → 公钥永远缺失 → 切 enforce 时整批 401 掉线
+          //   这是「沉默失败」的典型形状：每一步看起来都正常。
+          try {
+            const j = JSON.parse(data);
+            if (j && j.sigCode === 'bad_public_key' && shouldRetryRegister()) {
+              console.warn('[A2A] 🔑 注册表未登记本机公钥 → 补注册（携带 publicKey）');
+              registerToRegistry().catch((e) =>
+                console.error(`[A2A] ⚠️ 补注册失败: ${e.message || e}`));
+            }
+          } catch { /* 非 JSON 或旧注册表：忽略 */ }
+          resolve(data);
+        });
       });
       req.on('error', (e) => {
         console.error(`[A2A] ⚠️ 心跳失败 (${REGISTRY_URL}):`, e.message);

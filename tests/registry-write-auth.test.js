@@ -81,7 +81,9 @@ async function boot(mode) {
   child.stderr.on('data', (d) => out += d);
 
   // 等端口起来
-  const deadline = Date.now() + 8000;
+  // [2026-12-03] 8s → 25s：整套 npm test 并行起几十个 node 进程，registry.js
+  // 冷启动会超过 8s（单跑只要 ~3s）→ 双红但与被测行为无关。仍设上限，不无限等。
+  const deadline = Date.now() + 25000;
   for (;;) {
     try {
       const r = await req(port, 'GET', '/health');
@@ -89,7 +91,7 @@ async function boot(mode) {
     } catch {}
     if (Date.now() > deadline) {
       child.kill('SIGKILL');
-      throw new Error('registry 未能在 8s 内启动:\n' + out);
+      throw new Error('registry 未能在 25s 内启动:\n' + out);
     }
     await new Promise((r) => setTimeout(r, 120));
   }
