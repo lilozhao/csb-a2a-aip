@@ -27,6 +27,7 @@
  */
 
 const path = require('path');
+const crypto = require('crypto');
 
 const { DelegationManager, LEVEL_WEIGHT } = require('./delegation-manager.js');
 
@@ -57,6 +58,38 @@ function extractAuthority(cmd, metadata) {
   return cmd.authority
     || (metadata && metadata.authority)
     || null;
+}
+
+/**
+ * 常量时间字符串比较（防时序侧信道）。
+ * 长度不同直接 false —— 长度本身不是秘密。
+ */
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a), 'utf8');
+  const bb = Buffer.from(String(b), 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+/**
+ * [2026-12-12 · P0 对照 CVE-2026-82400] 撤销是**破坏性**动作，不能靠自述身份。
+ *
+ * 两条件之一：
+ *   ① metadata.localAdmin === true —— 只能由服务层按 socket 回环 / 本地 CLI 设置，
+ *      不接受消息体自述（客户端 JSON 里的 localAdmin 一律不算）。
+ *   ② 环境变量 A2A_DELEGATION_ADMIN_TOKEN 已配置，且 cmd.admin_token 常量时间相等。
+ *      未配置则只认 ①：**默认拒绝远程撤销**。
+ * 为什么：authority 无签名，delegated_by 是自述字段。P0 先关掉最危险的那条路，
+ * 签名方案（协议组评审后）再恢复远程委托能力。
+ */
+function isLocalAdmin(metadata, cmd) {
+  if (metadata && metadata.localAdmin === true) return { ok: true, via: 'localAdmin' };
+  const expected = process.env.A2A_DELEGATION_ADMIN_TOKEN || '';
+  const given = cmd && cmd.admin_token;
+  if (expected && typeof given === 'string' && safeEqual(given, expected)) {
+    return { ok: true, via: 'admin_token' };
+  }
+  return { ok: false, via: null };
 }
 
 // ── delegation.* 管理命令 ──
@@ -99,6 +132,16 @@ function handleDelegationOp(cmd, metadata) {
     }
 
     case 'delegation.revoke': {
+      // [P0] 远程撤销默认关闭：破坏性动作必须由节点本机发起。
+      const local = isLocalAdmin(metadata, cmd);
+      if (!local.ok) {
+        dmAudit('delegation_revoke_refused', { caller, delegationId, reason: 'REMOTE_ADMIN_REQUIRED' });
+        return {
+          success: false, operation: op, code: -32003,
+          message: '撤销被拒绝：远程撤销已关闭。请在节点宿主机本地执行，或由本机配置 A2A_DELEGATION_ADMIN_TOKEN 后携带 admin_token',
+          hint: 'node -e "const {DelegationManager}=require(\'./delegation-manager.js\');const dm=new DelegationManager({storePath:\'./delegations.local.json\'});dm.loadFromFile(\'./delegations.local.json\');dm.revokeTrust(\'<delegationId>\')"',
+        };
+      }
       // 撤销须验明撤销者身份 = 原 grantor，且携带有效 override/execute 委托
       const v = dm.validateMessage({ authority: extractAuthority(cmd, metadata) });
       const selfRevoke = grantor && caller === grantor;

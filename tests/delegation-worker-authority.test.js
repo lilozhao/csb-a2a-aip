@@ -63,7 +63,10 @@ test('F11-③ inform/request 级证书不得通过 execute 闸', () => {
   const store = path.join(dir, 's.json');
   fs.writeFileSync(store, JSON.stringify({ trusts: [{ grantor: '若兰', grantee: '阿轩 🔧', scope: ['*'], level: 'inform', createdAt: Date.now() }] }));
   const { dm, LEVEL_WEIGHT } = loadWorkerWithStore(store);
-  const v = dm.validateMessage({ authority: { delegated_by: '若兰', scope: ['*'] } });
+  const now = Date.now();
+  const v = dm.validateMessage({ authority: {
+    delegated_by: '若兰', scope: ['*'], issued_at: now - 1000, expires_at: now + 600_000,
+  } });
   // 有效但级别不足 → requireAuthority 必须拒
   assert.equal(LEVEL_WEIGHT[v.effectiveLevel] < LEVEL_WEIGHT.execute, true);
 });
@@ -72,7 +75,11 @@ test('F11-④ 合法 execute 证书放行', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'delw-'));
   const { dm, LEVEL_WEIGHT } = loadWorkerWithStore(makeStore(dir));
   // 证书须自声明 level（生效级别 = min(声明, 信任表)）——与 delegation-handler 同口径
-  const v = dm.validateMessage({ authority: { delegated_by: '若兰', scope: ['*'], level: 'execute' } });
+  const now = Date.now();
+  const v = dm.validateMessage({ authority: {
+    delegated_by: '若兰', scope: ['*'], level: 'execute',
+    issued_at: now - 1000, expires_at: now + 600_000,
+  } });
   assert.equal(v.valid, true);
   assert.equal(LEVEL_WEIGHT[v.effectiveLevel] >= LEVEL_WEIGHT.execute, true);
 });

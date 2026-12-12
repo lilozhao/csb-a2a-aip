@@ -53,7 +53,19 @@ const DEFAULT_CONFIG = {
   maxScopeDepth: 3,
   requireSignature: false,
   autoExpireCheck: true,
+  // [2026-12-12 · P0] 单条 authority 的有效期上限。wrapMessage 默认 10 分钟；
+  //   收进来的证书若声称活过一天，视为伪造/配置错误，直接拒。
+  maxAuthorityTtlMs: 24 * 60 * 60 * 1000,
 };
+
+/**
+ * 严格毫秒时间戳：只认 number 且有限。
+ * 为什么不用 Number(v)：Number(null)=0、Number('')=0、Number('forever')=NaN，
+ * 前两个会把「字段缺失」伪装成「1970 年」——正是 CVE-2026-82400 那类「没查」。
+ */
+function strictMs(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
 
 // ============================================
 // 授权委托管理器
@@ -286,17 +298,27 @@ class DelegationManager {
   // ==========================================
 
   /**
-   * 验证入站消息的 authority 委托
-   * @param {object} message - 收到的消息（含 authority 字段）
-   * @returns {object} 验证结果
-   *   - valid: boolean      是否通过验证
-   *   - effectiveLevel: string  生效的委托等级（验证失败则为 'inform'）
-   *   - reason: string      原因说明
-   *   - authority: object   原始 authority（如有）
-   *   - matchingTrust: object  匹配的信任条目（如有）
+   * 验证入站消息的 authority 委托。
+   *
+   * [2026-12-12 · P0 对照 CVE-2026-82400]
+   *   1. 单时钟：入口算一次 now，全函数复用（含 _expireCheck），
+   *      避免同一次判定里出现三个 Date.now() 的跨毫秒不一致。
+   *   2. 时间四类异常一律 fail closed：缺失 / 不可解析 / 窗口倒置 / 超上限。
+   *      原实现 `if (authority.expires_at && ...)` 对缺失字段直接跳过 ——
+   *      「没查」和「查了但通过」在返回值上不可区分，这是本类漏洞的根。
+   *   3. 子不得活过父：expires_at 不得超过命中的信任条目 expiresAt。
+   *
+   * ⚠️ 已知边界（P0 未解，待签名方案）：authority 本身无签名，
+   *   delegated_by / grantee 仍是自述字段。本函数只保证「时间与本地信任表一致」，
+   *   不保证「这条委托是 grantor 签的」。远程动作必须另有闸门（见 delegation-handler）。
+   *
+   * @param {object} message
+   * @param {object} [options]
+   * @param {number} [options.now] 判定时刻（ms）。显式传入可做确定性测试与 as-of 校验。
    */
-  validateMessage(message) {
-    this._expireCheck();
+  validateMessage(message, options = {}) {
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    this._expireCheck(now);
 
     // 1. 检查是否有 authority 字段
     const authority = message.authority || (message.params && message.params.authority);
@@ -321,18 +343,7 @@ class DelegationManager {
       };
     }
 
-    // 3. 过期校验
-    if (authority.expires_at && authority.expires_at < Date.now()) {
-      return {
-        valid: false,
-        effectiveLevel: 'inform',
-        reason: `授权委托已过期 (${new Date(authority.expires_at).toISOString()})`,
-        authority,
-        matchingTrust: null,
-      };
-    }
-
-    // 4. 查找匹配的信任条目
+    // 3. 查找匹配的信任条目
     const scope = authority.scope || ['*'];
     const scopeToCheck = Array.isArray(scope) ? scope : [scope];
 
@@ -353,12 +364,76 @@ class DelegationManager {
       };
     }
 
-    // 5. 验证过期
-    if (matchingTrust.expiresAt && matchingTrust.expiresAt < Date.now()) {
+    // 4. 时间校验（单时钟；四类异常 fail closed）
+    const issuedAt = strictMs(authority.issued_at);
+    const expiresAt = strictMs(authority.expires_at);
+    if (issuedAt === null || expiresAt === null) {
+      return {
+        valid: false,
+        effectiveLevel: 'inform',
+        reason: 'authority 的 issued_at/expires_at 缺失或不可解析（必须是毫秒时间戳）',
+        authority,
+        matchingTrust,
+      };
+    }
+    if (expiresAt <= issuedAt) {
+      return {
+        valid: false,
+        effectiveLevel: 'inform',
+        reason: `authority 时间窗口倒置 (issued_at=${issuedAt}, expires_at=${expiresAt})`,
+        authority,
+        matchingTrust,
+      };
+    }
+    const maxTtl = strictMs(this.config.maxAuthorityTtlMs);
+    if (maxTtl !== null && expiresAt - issuedAt > maxTtl) {
+      return {
+        valid: false,
+        effectiveLevel: 'inform',
+        reason: `authority 有效期 ${expiresAt - issuedAt}ms 超出上限 ${maxTtl}ms`,
+        authority,
+        matchingTrust,
+      };
+    }
+    // 边界语义：expires_at 那一毫秒即失效（右开），与 CVE 修复的 atMs >= expiresMs 对齐。
+    if (now >= expiresAt) {
+      return {
+        valid: false,
+        effectiveLevel: 'inform',
+        reason: `授权委托已过期 (${new Date(expiresAt).toISOString()})`,
+        authority,
+        matchingTrust,
+      };
+    }
+
+    // 5. 信任条目过期
+    if (matchingTrust.expiresAt && matchingTrust.expiresAt < now) {
       return {
         valid: false,
         effectiveLevel: 'inform',
         reason: `信任条目已过期 (${new Date(matchingTrust.expiresAt).toISOString()})`,
+        authority,
+        matchingTrust,
+      };
+    }
+
+    // 5b. 子不得活过父（OpenA2A 1.1.0 的 temporal narrowing）
+    if (strictMs(matchingTrust.expiresAt) !== null && expiresAt > matchingTrust.expiresAt) {
+      return {
+        valid: false,
+        effectiveLevel: 'inform',
+        reason: `authority 寿命超出父信任条目 (expires_at=${expiresAt}, trust.expiresAt=${matchingTrust.expiresAt})`,
+        authority,
+        matchingTrust,
+      };
+    }
+
+    // 5c. delegation_id 若声明，必须与命中的信任条目一致
+    if (authority.delegation_id != null && authority.delegation_id !== matchingTrust.id) {
+      return {
+        valid: false,
+        effectiveLevel: 'inform',
+        reason: `delegation_id 与信任条目不匹配 (声明 ${authority.delegation_id}, 实际 ${matchingTrust.id})`,
         authority,
         matchingTrust,
       };
@@ -457,11 +532,11 @@ class DelegationManager {
   /**
    * 清理过期信任
    */
-  _expireCheck() {
+  _expireCheck(now = Date.now()) {
     if (!this.config.autoExpireCheck) return;
     const before = this.trusts.length;
     this.trusts = this.trusts.filter(t => {
-      if (t.expiresAt && t.expiresAt < Date.now()) {
+      if (t.expiresAt && t.expiresAt < now) {
         console.log(`[Delegation] ⌛ 信任已过期: ${t.grantor} → ${t.grantee} (${t.id})`);
         return false;
       }
