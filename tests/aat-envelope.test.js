@@ -178,5 +178,49 @@ test('✅ 结论盖在 sender 上也能落进信封（REST 现拼 restMeta 的�
   assert.strictEqual(row.aat.fingerprint, ENV.keyFingerprint(PEER.publicJwk));
 });
 
+// ── [W-63 补洞 2026-12-03] JSON-RPC 路径：sender 在 params.sender ──
+// 真事故：11-23 上线后 94 条 JSON-RPC 入站全落 no_verdict，
+// 因为结论只盖在 body.sender（REST 形态），而 _sendMessage() 只展开 params.sender。
+test('🛡️ JSON-RPC(params.sender) 必须落到信封 —— 曾经 94 条全 no_verdict 的那条路', () => {
+  const verdict = ENV.makeVerdict({ valid: false, key: PEER.publicJwk, token: 'a.b.c', error: 'bad_signature' });
+  const body = {
+    jsonrpc: '2.0', method: 'SendMessage',
+    params: { sender: { name: '明德', url: PEER_URL }, message: { role: 'user', parts: [{ text: 'hi' }] } },
+  };
+  assert.strictEqual(ENV.stampRequest(body, verdict), 1, '应盖到 params.sender 一处');
+  // 复刻 _sendMessage() 现拼 taskMetadata 的写法（只展开 params.sender）
+  const taskMetadata = { ...(body.params.sender ? { sender: body.params.sender } : {}) };
+  const s = ENV.summarize(taskMetadata);
+  assert.notStrictEqual(s.error, 'no_verdict', '经 JSON-RPC 入站绝不能落到 no_verdict');
+  assert.strictEqual(s.error, 'bad_signature');
+  assert.strictEqual(s.fingerprint, ENV.keyFingerprint(PEER.publicJwk), '失败分支也要带指纹');
+});
+
+test('🛡️ REST 平铺 body（sender 在顶层）同样能落进信封', () => {
+  const verdict = ENV.makeVerdict({ valid: true, key: PEER.publicJwk, token: 'a.b.c' });
+  const body = { sender: { name: '明德', url: PEER_URL }, message: { parts: [{ text: 'hi' }] } };
+  assert.strictEqual(ENV.stampRequest(body, verdict), 1);
+  const s = ENV.summarize({ sender: body.sender });
+  assert.strictEqual(s.valid, true);
+});
+
+test('🛡️ stampRequest 无可盖章对象 → 返回 0（调用方必须报警，不许静默）', () => {
+  assert.strictEqual(ENV.stampRequest({ jsonrpc: '2.0', method: 'SendMessage', params: { message: { parts: [] } } }, ENV.makeVerdict({ valid: false, error: 'no_token' })), 0);
+  assert.strictEqual(ENV.stampRequest(null, ENV.makeVerdict({ valid: false })), 0);
+});
+
+test('🛡️ 一次请求盖多处时，必须是同一个 verdict 对象（不许各自复制出不同结论）', () => {
+  const verdict = ENV.makeVerdict({ valid: true, key: PEER.publicJwk, token: 'z' });
+  const body = {
+    sender: { name: '明德' },
+    metadata: {},
+    params: { sender: { name: '明德' }, metadata: {} },
+  };
+  assert.ok(ENV.stampRequest(body, verdict) >= 3);
+  assert.strictEqual(ENV.read(body.metadata), verdict);
+  assert.strictEqual(ENV.read(body.params.metadata), verdict);
+  assert.strictEqual(ENV.read(body.params.sender), verdict);
+});
+
 console.log(`\n=== ${passed} passed, ${failed} failed ===`);
 process.exit(failed === 0 ? 0 : 1);

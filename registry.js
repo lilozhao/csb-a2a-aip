@@ -11,6 +11,7 @@ const path = require('path');
 const { cstNow } = require('./lib/a2a-cst');   // CST-01：所有落盘/对外时间一律 CST
 const crypto = require('crypto');
 const { sendWarmReject, CODES } = require('./warm-reject');
+const heartbeatSig = require('./a2a-heartbeat-sig');
 
 const DATA_DIR = process.env.A2A_DATA_DIR || path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -340,6 +341,10 @@ app.use(express.json());
 //   /health 暴露 registryWriteAuth 三态，让"收紧没生效"这件事可见。
 const WRITE_AUTH_MODE = String(process.env.REGISTRY_WRITE_AUTH || 'enforce').toLowerCase();
 
+// 心跳验签模式（六步 conformance ⑤）。放在模块级而非路由内，
+// 是为了 /health 能报出来 —— 「收紧没生效」和「生效了」外观必须不一样。
+const HEARTBEAT_SIG_MODE = String(process.env.HEARTBEAT_SIG_MODE || 'shadow').toLowerCase();
+
 /** 当前写鉴权状态（给 /health 用，可机械核对） */
 function writeAuthStatus() {
   const hasToken = !!process.env.REGISTRY_ADMIN_TOKEN;
@@ -362,6 +367,29 @@ function adminTokenOk(req) {
   const b = Buffer.from(String(want));
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * 校验心跳签名（六步 conformance ⑤ 的修复）。
+ *
+ * 公钥来源：注册时登记的 agent.publicKey（JWK）。
+ * 尚未登记的 Agent 一律 bad_public_key —— 不能"没公钥就放行"，
+ * 否则攻击者只要抢先注册一个没公钥的同名条目就能绕过。
+ *
+ * @param {{agent:object, body:object}} args
+ * @returns {{ok:boolean, code:string, reason?:string}}
+ */
+function verifyHeartbeatAuth({ agent, body }) {
+  if (!agent) return { ok: false, code: 'unknown_agent', reason: '未注册' };
+  const publicJwk = agent.publicKey;
+  if (!publicJwk || !publicJwk.x) {
+    return {
+      ok: false,
+      code: 'bad_public_key',
+      reason: `「${agent.name}」未登记公钥（重新注册并在 body 带 publicKey）`,
+    };
+  }
+  return heartbeatSig.verifyHeartbeat(body, publicJwk);
 }
 
 function writeAuthGuard(scope, extra = {}) {
@@ -401,7 +429,7 @@ function writeAuthGuard(scope, extra = {}) {
 
 // 注册智能体
 app.post('/register', (req, res) => {
-  const { name, host, port, description, skills, capabilities, version, platform, aliases, memory_topics } = req.body;
+  const { name, host, port, description, skills, capabilities, version, platform, aliases, memory_topics, publicKey } = req.body;
 
   if (!name || !host || port === undefined || port === null) {
     return res.status(400).json({ error: '缺少必要参数: name, host, port' });
@@ -437,15 +465,31 @@ app.post('/register', (req, res) => {
     const newPort = port === undefined || port === null ? null : Number(port);
     const addressChanged = String(prev.host || '') !== cleanHost || prevPort !== newPort;
 
-    if (addressChanged && WRITE_AUTH_MODE !== 'off' && !adminTokenOk(req)) {
+    // 公钥变更与地址变更同级：抢先把「若兰」的 publicKey 换成自己的，
+    // 之后就能用自己的私钥签出合法心跳，验签形同虚设。必须同一道闸。
+    const newPubX = publicKey && publicKey.x ? String(publicKey.x) : null;
+    const prevPubX = prev.publicKey && prev.publicKey.x ? String(prev.publicKey.x) : null;
+    // ⚠️ 首次登记（prev 为 null）必须放行，否则所有老条目升级时都会被判成「换钥」而 403 ——
+    // 部署时 21 个 Agent 一个都上不来。只拦「已有公钥被替换」这一种。
+    const keyChanged = newPubX !== null && prevPubX !== null && newPubX !== prevPubX;
+    if (newPubX !== null && prevPubX === null) {
+      console.log(`[A2A] 🔑 首次登记公钥: ${name} x=${newPubX.slice(0, 8)}…（此后更换需 admin token）`);
+    }
+
+    if ((addressChanged || keyChanged) && WRITE_AUTH_MODE !== 'off' && !adminTokenOk(req)) {
       if (WRITE_AUTH_MODE === 'enforce') {
         const from = req.get('X-Forwarded-For') || req.socket?.remoteAddress || '?';
-        console.warn(`[write-auth][enforce] 拒绝注册覆盖: ${name} ${prev.host}:${prevPort} → ${cleanHost}:${newPort} from=${from}`);
+        const what = keyChanged ? '更换公钥' : '改名';
+        console.warn(`[write-auth][enforce] 拒绝注册覆盖(${what}): ${name} ${prev.host}:${prevPort} → ${cleanHost}:${newPort} from=${from}`);
         return sendWarmReject(res, {
           code: CODES.SCOPE_VIOLATION,
           httpStatus: 403,
-          reason: `已存在同名 Agent「${name}」，不允许无凭据改名 ${prev.host}:${prevPort} → ${cleanHost}:${newPort}`,
-          next_step: '地址确需变更时带 X-Admin-Token；若你只是重启，请用与上次相同的 host:port 注册。',
+          reason: keyChanged
+            ? `已存在同名 Agent「${name}」，不允许无凭据更换公钥（可据此冒充其心跳签名）`
+            : `已存在同名 Agent「${name}」，不允许无凭据改名 ${prev.host}:${prevPort} → ${cleanHost}:${newPort}`,
+          next_step: keyChanged
+            ? '确需轮换密钥时带 X-Admin-Token；正常请用原私钥签名注册。'
+            : '地址确需变更时带 X-Admin-Token；若你只是重启，请用与上次相同的 host:port 注册。',
           detail: {
             agent: name,
             current: { host: prev.host, port: prevPort },
@@ -478,6 +522,11 @@ app.post('/register', (req, res) => {
     platform: platform || null,
     aliases: finalAliases,
     memory_topics: (Array.isArray(memory_topics) ? memory_topics : []).slice(0, 50),
+    // 心跳验签用。只存公钥（JWK），永不接触私钥。
+    // 未传则保留原值（重启重注册不该把公钥抹掉）；两侧都没有就是 null。
+    publicKey: (publicKey && publicKey.x)
+      ? { kty: 'OKP', crv: 'Ed25519', x: String(publicKey.x) }
+      : (existingIndex >= 0 ? (registry.agents[existingIndex].publicKey || null) : null),
     url,
     agentCard,
     lastHeartbeat: cstNow(),
@@ -537,7 +586,7 @@ app.post('/register', (req, res) => {
 //     · 未提供 host/port → 保持旧行为（向后兼容）
 //   每次纠正/拒绝都返回结构化字段，调用方不必猜。
 app.post('/heartbeat', (req, res) => {
-  const { name, version, platform, host, port } = req.body;
+  const { name, version, platform, host, port, ts, sig, sigAlg, sigVer } = req.body;
 
   if (!name) {
     return res.status(400).json({ error: '缺少 name 参数' });
@@ -548,6 +597,36 @@ app.post('/heartbeat', (req, res) => {
 
   if (!agent) {
     return res.status(404).json({ error: '智能体未注册' });
+  }
+
+  // ── 心跳签名校验（六步 conformance ⑤）────────────────────
+  //
+  // 病：不加任何凭据 POST {"name":"若兰"} 就能刷新 lastHeartbeat ——
+  // 「在线」不是「他真的在」，而是「有人替他报了个到」。
+  //
+  // 灰度三档（不能一刀切：21 个已注册实例都还没公钥，enforce 会全员掉线）：
+  //   off     = 完全按老行为（默认，兼容）
+  //   shadow  = 验，但不拦；只记 would_reject，用于观察谁还没升级
+  //   enforce = 验不过 → 401，不更新 lastHeartbeat
+  const HB_SIG_MODE = HEARTBEAT_SIG_MODE;
+  const hbSig = verifyHeartbeatAuth({ agent, body: { name, ts, host, port, sig, sigAlg, sigVer } });
+
+  if (HB_SIG_MODE !== 'off' && !hbSig.ok) {
+    const tag = HB_SIG_MODE === 'enforce' ? '拒绝' : 'shadow 本应拒绝';
+    console.warn(`[A2A] ${HB_SIG_MODE === 'enforce' ? '⛔' : '👻'} 心跳${tag}: ${name} code=${hbSig.code} ${hbSig.reason || ''}`);
+    if (HB_SIG_MODE === 'enforce') {
+      return res.status(401).json({
+        success: false,
+        error: '心跳签名校验失败',
+        // code 必须原样透出：客户端要据此区分「没签名」「公钥没登记」「签名错」「过期」，
+        // 混成一个 auth_required 等于把诊断信息扔掉（六步的教训）。
+        code: hbSig.code,
+        reason: hbSig.reason,
+        detail: { name },
+        next_step: '用本机 AID 私钥对 (name,ts,host,port) 签名后重发；详见 a2a-heartbeat-sig.js',
+      });
+    }
+    res.setHeader('X-Heartbeat-Sig', `shadow-denied:${hbSig.code}`);
   }
 
   agent.lastHeartbeat = cstNow();
@@ -601,6 +680,8 @@ app.post('/heartbeat', (req, res) => {
     success: true,
     pendingMessages: pendingMessages.length,
     addressDrift,
+    sigMode: HB_SIG_MODE,
+    sigCode: hbSig.code,
   });
 });
 
@@ -1114,6 +1195,9 @@ app.get('/health', (req, res) => {
     service: 'a2a-registry', port: PORT, agents: agentCount,
     identity: global.__identityStatus || { mounted: null, reason: 'not_initialized' },
     registryWriteAuth: writeAuth,
+    // 心跳验签三态：off / shadow / enforce。enforce 时未登记公钥的 Agent 会 401，
+    // 所以升级顺序必须是 off → shadow → enforce，且此字段必须可观测。
+    heartbeatSigMode: HEARTBEAT_SIG_MODE,
     ...(degraded ? { status: 'degraded', degradedReason: ['registryWriteAuth: enforce 但未配 REGISTRY_ADMIN_TOKEN（改址/删除已 403，心跳/注册仍放行）'] } : {}),
     tools_sha256: tools,
     uptime: Math.floor(process.uptime()), now: cstNow()   // CST-01

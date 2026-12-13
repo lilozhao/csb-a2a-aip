@@ -62,7 +62,7 @@ function req(port, method, p, body, headers = {}) {
   });
 }
 
-async function waitPort(port, ms = 8000) {
+async function waitPort(port, ms = 25000) {   // [2026-12-03] 8s→25s：并行套件里冷启动会超 8s
   const deadline = Date.now() + ms;
   for (;;) {
     try {

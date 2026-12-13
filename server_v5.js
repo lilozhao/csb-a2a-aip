@@ -63,6 +63,7 @@ try { knownAgents = JSON.parse(fs.readFileSync(path.join(__dirname, 'known-agent
 // [明澈 P2「身份不许有默认值」· 2026-10-02] 身份名与文件统一走 a2a-identity（A2A_AGENT_NAME 优先，
 //   CDP_NAME 兼容回退，缺失/不一致均拒绝启动）。identity 文件的其余字段照旧使用。
 const { resolveIdentity } = require('./a2a-identity');
+const heartbeatSig = require('./a2a-heartbeat-sig');
 let resolved;
 try {
   resolved = resolveIdentity();
@@ -140,6 +141,15 @@ async function registerToRegistry() {
       throw new Error('[registerToRegistry] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
     const extras = aipIntegration ? (aipIntegration.getAdapter()?.getRegistrationExtras() || {}) : {};
+    // 注册即登记公钥（心跳验签用）。拿不到私钥就传 undefined，
+    // 由注册表保留原值/置 null —— 不编造公钥。
+    let publicKey;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (self.ok) publicKey = heartbeatSig.publicJwkFromPrivate(self.privateKey);
+    } catch (e) {
+      console.warn('[A2A] ⚠️ 注册时取公钥失败（心跳验签将不可用）:', e.message);
+    }
     const body = JSON.stringify({
       name: identity.name,
       host: publicHost,
@@ -151,6 +161,7 @@ async function registerToRegistry() {
       skills: identity.skills || [],
       capabilities: identity.capabilities || { chat: true, vision: true, voice: true, selfie: true },
       memory_topics: identity.memory_topics || [],
+      ...(publicKey ? { publicKey } : {}),
       ...extras,
     });
     const url = new URL(REGISTRY_URL);
@@ -189,7 +200,26 @@ async function sendHeartbeat() {
     if (!publicHost) {
       throw new Error('[sendHeartbeat] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
-    const body = JSON.stringify({ name: identity.name, host: publicHost, port: parseInt(port) });
+    const portNum = parseInt(port);
+
+    // 心跳签名（六步 conformance ⑤）：让注册表能证明「是他本人报的到」。
+    // 拿不到私钥时**不降级成裸心跳**——降级等于把自己锁死在不及格状态，
+    // 而且会在灰度 enforce 后被踢下线却看不出原因。宁可发不出去并报错。
+    let sigFields;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (!self.ok) throw new Error(self.reason);
+      // CST-01：一律 +08:00，不用 toISOString（那会日切到 UTC）
+      const ts = require('./lib/a2a-cst').cstIso();
+      const payload = { name: identity.name, ts, host: publicHost, port: portNum };
+      const s = heartbeatSig.signHeartbeat(payload, self.privateKey);
+      sigFields = { ts, ...s };
+    } catch (e) {
+      console.error('[A2A] ⛔ 心跳签名失败，本次不发送（不降级为无签名）:', e.message);
+      return;
+    }
+
+    const body = JSON.stringify({ name: identity.name, host: publicHost, port: portNum, ...sigFields });
     const url = new URL(REGISTRY_URL);
     return new Promise((resolve, reject) => {
       const req = (url.protocol === 'https:' ? https : http).request(url.origin + '/heartbeat', {
@@ -199,7 +229,25 @@ async function sendHeartbeat() {
         let data = '';
         res.setEncoding('utf8');   // [10-25] 逐 chunk 解码会把跨界多字节字符切成 U+FFFD
         res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve(data));
+        res.on('end', () => {
+          // 自愈：注册表说「没登记我的公钥」时补注册。
+          //
+          // 为什么必须在这里补，而不是等 verifyRegistration()：
+          //   后者只检查「名字在不在名录」。下面这条时序会让它永远看不出问题 ——
+          //     ① Agent 先升级并注册到**旧**注册表 → publicKey 被丢弃（旧代码不认这个字段）
+          //     ② 注册表随后升级 → 名录里仍然有这个名字 → verifyRegistration() 返回 true
+          //     ③ 于是永远不会补注册 → 公钥永远缺失 → 切 enforce 时整批 401 掉线
+          //   这是「沉默失败」的典型形状：每一步看起来都正常。
+          try {
+            const j = JSON.parse(data);
+            if (j && j.sigCode === 'bad_public_key' && shouldRetryRegister()) {
+              console.warn('[A2A] 🔑 注册表未登记本机公钥 → 补注册（携带 publicKey）');
+              registerToRegistry().catch((e) =>
+                console.error(`[A2A] ⚠️ 补注册失败: ${e.message || e}`));
+            }
+          } catch { /* 非 JSON 或旧注册表：忽略 */ }
+          resolve(data);
+        });
       });
       req.on('error', (e) => {
         console.error(`[A2A] ⚠️ 心跳失败 (${REGISTRY_URL}):`, e.message);
@@ -900,15 +948,6 @@ const inboundAuthHook = (req, res, next) => {
     const aatEnvelope = require('./a2a-aat-envelope.js');
     let aatVerified = false, aatVerifiable = null, aatError = null;
     {
-      const mdCandidates = [
-        req.body?.params?.metadata,
-        req.body?.params?.message?.metadata,
-        req.body?.params?.configuration?.metadata,
-        req.body?.metadata,
-        // REST 入口（/message:send、/message:stream）是 **平铺 body**，没有 params 包一层
-        req.body?.message?.metadata,
-        req.body?.configuration?.metadata,
-      ].filter((md) => md && typeof md === 'object');
       let verdict;
       if (!sender.aat) {
         verdict = aatEnvelope.makeVerdict({ valid: false, error: 'no_token' });
@@ -942,11 +981,21 @@ const inboundAuthHook = (req, res, next) => {
         }
       }
       req.aatVerdict = verdict;
-      for (const md of mdCandidates) aatEnvelope.stamp(md, verdict);
-      // REST 入口会现拼 restMeta={sender:req.body.sender}（新对象，不继承 body 的 metadata），
-      // 故结论必须同时盖在 sender 对象上 —— 否则 REST 路径的信封里永远没有 aat。
-      if (req.body?.sender && typeof req.body.sender === 'object') {
-        aatEnvelope.stamp(req.body.sender, verdict);
+      // [2026-12-03 · W-63 补洞] 原实现逐个盖 mdCandidates + req.body.sender，
+      //   漏了 `params.sender` —— 而 JSON-RPC 的 sender 恰恰在那儿。
+      //   _sendMessage() 现拼 taskMetadata 时只展开 params.sender，
+      //   于是 Symbol 键没跟着走，11-23~12-02 的 94 条入站全落 no_verdict。
+      //   改用 stampRequest 一次性覆盖 extractSender 的所有取源顺序。
+      //   返回值 0 = 无处可盖，必须显式警告 —— 静默失败正是这次的根因。
+      const stampedCount = aatEnvelope.stampRequest(req.body, verdict);
+      req.aatStampedCount = stampedCount;
+      if (stampedCount === 0) {
+        console.warn(`[W-63] ⚠️ 验签结论无处可盖（path=${req.path}）→ 信封将记 no_verdict`);
+      }
+      // 兜底：_sendMessage() 只在 params.sender 存在时才把它放进 taskMetadata；
+      //   若对方把 sender 放在 body 顶层（JSON-RPC 也允许），直接挂到 params.sender 上。
+      if (req.body?.params && !req.body.params.sender && req.body?.sender && typeof req.body.sender === 'object') {
+        req.body.params.sender = req.body.sender;
       }
     }
     if (inboundAuthMode === inboundAuth.MODE.OFF) return next();

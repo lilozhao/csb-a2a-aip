@@ -1,5 +1,47 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.3.26（2026-12-12）— P0：delegation authority 时间 fail-closed + 远程撤销关闭
+
+### 背景
+
+对照 CVE-2026-82400（@opena2a/aim-sdk 委托链不读签名载荷内的 createdAt/expiresAt）排查本仓，
+结论：AAT 主链路无此洞（exp/iat 在签名内、读时钟、四类异常全拒）；同构风险在 delegation——
+且更原始，`authority` 完全没有签名。分析全文见 `docs/security/2026-12-12-cve-2026-82400-csb-a2a-crosscheck.md`（workspace 侧）。
+
+### fix(P0-1): `validateMessage` 时间校验 fail closed（delegation-manager.js）
+
+修复前 PoC 实测：缺 `expires_at` / `expires_at:"forever"` / 窗口倒置 / 子寿命超父 —— 全部 `valid=true`。
+「没查」和「查了但通过」在返回值上不可区分，这是本类漏洞的根。
+
+- `issued_at`/`expires_at` 必须是有限数字，缺失或不可解析一律拒（新增 `strictMs()`，不用 `Number()`：`Number(null)=0` 会把缺字段伪装成 1970）
+- 窗口倒置（`expires_at <= issued_at`）拒
+- 有效期超上限拒（新配置 `maxAuthorityTtlMs`，默认 24h）
+- 子不得活过父：`expires_at > trust.expiresAt` 拒（OpenA2A 1.1.0 的 temporal narrowing，我们此前两处都没有）
+- `delegation_id` 若声明，必须与命中的信任条目一致
+- **单时钟**：入口取一次 `now` 全函数复用（含 `_expireCheck(now)`），此前同一次判定用三个 `Date.now()`
+- 边界语义写明：`now >= expires_at` 即失效（右开），与 CVE 修复的 `atMs >= expiresMs` 对齐
+
+⚠️ **破坏性变更**：修复前允许省略 `issued_at/expires_at`，修复后必须提供。`wrapMessage()` 一直会写这两个字段，走标准路径不受影响；手写证书/旧脚本需补。
+
+### fix(P0-2): 远程撤销默认关闭（delegation-handler.js）
+
+PoC 实证：伪造 `authority`（无签名）+ `sender.name` 填 grantor，即可远程 `delegation.revoke` 并**真实删除**信任条目（`success:true` / trusts 归 0）。
+
+- 新增 `isLocalAdmin(metadata, cmd)`：仅两种放行 —— `metadata.localAdmin===true`（服务层按 socket 回环/本地 CLI 注入，消息体自述不算），或本机配置 `A2A_DELEGATION_ADMIN_TOKEN` 且 `cmd.admin_token` 常量时间相等（`crypto.timingSafeEqual`）
+- 未命中 → 回 `REMOTE_ADMIN_REQUIRED` 并落哈希链审计 `delegation_revoke_refused`，信任表零改动
+- 与「execute/override 证书须 grantor 本地签发」的既有红线对齐；推荐仍是本机 `dm.revokeTrust(id)`
+
+### 未解（有意留给签名评审）
+
+`authority` 无签名，`delegated_by`/`grantee` 仍是自述字段。根治方案（Ed25519 签名 + 公钥取本地 pin 的 AID + 复用「验签/判时间」三段分离抽象）按 2026-12-12 决定：作为「A2A 安全委托」单独一轮协议组评审，通过后落地。
+
+### test
+
+- 新增 `tests/delegation-temporal-failclosed.test.js` 13 条（含 ①合法证书必须放过，防修成一律拒绝；⑩单时钟反例；⑪被拒的撤销不得改动信任表）
+- `tests/delegation-worker-authority.test.js` 补齐证书时间字段（旧用例依赖「省略即放行」的旧行为）
+- 结果：delegation + aat 相关 38/38 pass
+
+
 ## v5.3.25（2026-11-29）— delegation-worker 统一 authority 闸 + 写闸拒绝契约修复
 
 ### 上游（gitee/master 9b6c601）

@@ -224,7 +224,19 @@ test('🛡️ 过期 token → expired', () => {
 
 test('🛡️ ttl 为负（exp <= iat）→ invalid_exp（同样拒绝）', () => {
   withPinned(PEER.publicJwk, () => {
-    const token = forgedToken({ ttl: -10 });
+    // 2026-12-03：csb-security A-03 起 createAAT 直接拒 ttl<=0，没法再用它造非法 token。
+    // 手工签名造 exp <= iat，验证收件方独立把关（不依赖签发方守规矩）。
+    const now = Math.floor(Date.now() / 1000);
+    const header = { alg: 'EdDSA', typ: 'JWT' };
+    const payload = {
+      iss: PEER_ID, sub: PEER_ID, aud: MY_ID,
+      iat: now, exp: now - 10,
+      jti: `aat-negexp-${now}-${crypto.randomBytes(4).toString('hex')}`,
+      capabilities: ['a2a:send'],
+    };
+    const si = `${Buffer.from(JSON.stringify(header)).toString('base64url')}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
+    const sig = crypto.sign(null, Buffer.from(si), PEER.privateKey);
+    const token = `${si}.${sig.toString('base64url')}`;
     const r = AAT.verifyInbound({ ...SENDER, aat: token }, { expectedAudience: MY_ID });
     assert.strictEqual(r.ok, false);
     assert.ok(['invalid_exp', 'expired'].includes(r.error), `error=${r.error}`);
