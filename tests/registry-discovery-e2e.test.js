@@ -59,7 +59,17 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 (async function main() {
   const child = spawn(process.execPath, [path.join(REPO, 'registry.js')], {
-    env: { ...process.env, REGISTRY_PORT: String(PORT), A2A_DATA_DIR: DATA, REGISTRY_WRITE_AUTH: 'off' },
+    env: {
+      ...process.env,
+      REGISTRY_PORT: String(PORT),
+      A2A_DATA_DIR: DATA,
+      // [2026-12-13] 身份写者锁是**仓库级单例**（csb-identity/data/.writer.lock），
+      //   不随 A2A_DATA_DIR 变。并行跑测试时多个 registry 抢同一把锁 →
+      //   抢不到的那个身份路由降级 → 本测试的断言被环境拖红（并行跑才红、单跑全绿）。
+      //   给每个测试进程一个独立身份目录：隔离、幂等、不碰生产。
+      A2A_IDENTITY_DATA: path.join(DATA, 'identity'),
+      REGISTRY_WRITE_AUTH: 'off'
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let boot = '';

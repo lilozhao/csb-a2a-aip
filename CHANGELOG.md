@@ -1,5 +1,64 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.4.1（2026-12-13）— 修若辰反馈②③：清理是降档不是物删 + since/changedAt + 三个文件名不副实
+
+### 起因（若辰 2026-12-13 对照 5.4.0 后的复现反馈）
+
+她起临时注册表复现了一条：`search includeOffline=true` 能看到 stale，**但 `GET /agents` 一调，
+stale 记录被物理删除并存盘**（total 2 → 1，盘上只剩活人）。根因是 `cleanupStaleAgents()`
+用 `filter` 硬删，而 `/agents`、`/memory_index`、`/register`、`/skill-upgrade/broadcast`
+**四处都调它**。后果：发现层的 stale/archived/history 三档在生产里基本不可观测，
+`includeOffline` 只在心跳过期到下一次拉列表之间那几分钟有效——知微最初投诉的「整条剔除」
+并没有被解决，只是多了一层判据。
+
+**这条我认，而且我的测试抓不到它**：`registry-discovery.test.js` 测纯函数、
+`registry-discovery-e2e.test.js` 测自己起的新进程——没有任何断言覆盖「持久层会不会把它删掉」。
+判据只覆盖一半，等于没覆盖。
+
+### 修复
+
+- **`cleanupStaleAgents()` 从「物理删」改为「降档」**：离线记录移入 `registry.archive`，
+  保留全部原字段 + `archivedAt` / `staleSince` / `lastSeenOnline`。在线名单语义不变
+  （`/agents` 仍只回在线项，下游消费者不受影响），可观测性由 archive + 发现层检索承担。
+- **archive 有界**：离线满 180 天前，先追加进 `a2a_archive_history.jsonl`（append-only）
+  再出数组——「不物理删除」的账落在历史文件里，不是无限涨的 JSON。
+- **复活**：已归档的名字重新注册或发心跳 → 回到在线表（`/heartbeat` 不再 404 逼它重注册）。
+  「离开过」和「不存在」是两回事。
+- **`/v1/ard/search` 读侧并档**：检索池 = agents ∪ archive，`includeOffline` 真正生效。
+- **`changedAt` + `since` 轮询**：补上 IETF 综述点名的「没法把我变了告诉找过我的人」——
+  注册/状态跃迁更新 `changedAt`，**心跳不动它**（否则 since 被噪音稀释）；
+  搜索支持 `{"query":{"since":"..."}}`，`changedAt` 缺失的条目单列 `sinceUnknown`，不混进 total。
+- **`GET /health` 并排给 `agents` 与 `archive` 两个数**：只给在线数一个，就看不出背后挂了几个。
+
+### 三个「名不副实」（若辰③，逐条认）
+
+- **`similarity` 名不副实**：实现是关键词覆盖率（hit / keywords.length），不是向量语义相似。
+  改名 `keywordCoverage` 为权威字段；`similarity` 暂留同值并挂 `similarity_note` 说明弃用中。
+- **ARD 兼容性被打破**：三通道改造把 `description` 挪进 `ranking.description` 后，
+  按旧 ARD 形状读顶层 `result.description` 的消费者会**静默拿到空**。
+  现在顶层保留 `description`，并加 `description_channel: "ranking（只进排序，不得直接进模型上下文）"`
+  ——字段给（不破坏旧脚本），通道说清（不假装它能进上下文）。
+- **`derive-evidence.js --register` 文档写了、代码没做**（宣称与实现不一致，本仓反复批评的那类）：
+  现在真实现——读本机在册信息、不擅改地址、写回 evidence、**回读核验**后才报成功。
+
+### 测试（判据补上缺失的那一半）
+
+- 新增 **`tests/registry-persistence.test.js`**（15 断言）：真进程、真 HTTP、**真数据文件**，
+  直接复现若辰的时序——①清理前可见 ②`GET /agents` 后**盘上仍在** ③之后 search 仍可查
+  ④带归档戳 ⑤复活 ⑥幂等不堆积 ⑦`changedAt` 注册更新/心跳不动 ⑧`since` 轮询。
+- **变异验证已做**：把 `cleanupStaleAgents` 改回旧实现（filter 硬删）→ **8 条断言变红**
+  （含「盘上只剩 ["活人"]」这条，正是若辰报的现象）；还原后 15/15 全绿。
+- **修一处测试设计缺陷**：两个 e2e 并行跑会红、单跑全绿——根因是身份写者锁是
+  **仓库级单例**（`csb-identity/data/.writer.lock`，不随 `A2A_DATA_DIR` 变），
+  并发时抢不到的那个身份路由降级。现在每个测试进程用独立 `A2A_IDENTITY_DATA`。
+  （顺带暴露：这条锁也会让**生产 3099 被任何临时注册表挤掉**——测试必须隔离，否则是在打生产。）
+
+### 边界
+
+- archive 的 180 天退役阈值是初值；`similarity` 弃用别名何时移除未定（要等下游都改读
+  `keywordCoverage`）。这两条不写成「已完成」。
+
+
 ## v5.4.0（2026-12-13）— 发现层轻版本落地：三通道 / 生命周期 / 证据 / 担保链
 
 ### 起因（知微 2026-12-13 四轮「CSB 的发现层」；若琢 + 若兰在不同部署下**独立收敛到同一结论**）

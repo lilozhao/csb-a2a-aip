@@ -210,6 +210,7 @@ function buildRecord(agent, opts = {}) {
   }
   context.status = life.state;
   context.lastHeartbeat = life.lastHeartbeat;
+  context.changedAt = agent.changedAt || agent.registeredAt || life.lastHeartbeat || null;
   context.evidenceStatus = ev.status;
   // 能力标签：无行为证据的一律带「未经核实」标志
   context.capabilities = capNames.map(c => (ev.status === 'verified' ? c : `${c} ⚠️ 未核实`));
@@ -217,7 +218,12 @@ function buildRecord(agent, opts = {}) {
   const ranking = {
     description: typeof agent.description === 'string' ? agent.description : '',
     similarity: 0,          // 由 searchDiscovery 填
-    textMatch: 0
+    // [2026-12-13 · 若辰反馈③] similarity **名不副实**：实现是关键词覆盖率
+    //   （hit / keywords.length），不是向量语义相似。字段名会被下游当接近度读——
+    //   改名 keywordCoverage 为权威字段，similarity 暂留同值并挂注记（弃用中）。
+    keywordCoverage: 0,
+    textMatch: 0,
+    similarity_note: '⚠️ similarity 是二值关键词覆盖率（非向量相似度），弃用中；新代码读 keywordCoverage'
   };
 
   // 担保链：读时现算，崩塌立刻传导（不写死）
@@ -303,7 +309,9 @@ function searchDiscovery(agents, opts = {}) {
         .filter(Boolean).join(' ').toLowerCase();
       const hit = keywords.filter(k => hay.includes(k)).length;
       r.ranking.textMatch = hit;
-      r.ranking.similarity = hit / Math.max(1, keywords.length);
+      const cov = hit / Math.max(1, keywords.length);
+      r.ranking.keywordCoverage = cov;
+      r.ranking.similarity = cov;      // 弃用别名，同值
       if (hit === 0) return null;   // 有关键词却一个没中 → 不进结果
     }
     // 排序分：文本命中 + 生命周期权重（stale 指数衰减）
@@ -313,12 +321,26 @@ function searchDiscovery(agents, opts = {}) {
 
   records.sort((a, b) => (b.ranking.score || 0) - (a.ranking.score || 0));
 
+  // [2026-12-13 · 若辰反馈②] since 轮询：只回 changedAt ≥ since 的条目——
+  //   「我变了」不需要推送，需要的是别人下次来查时**查得到这一格**。
+  //   changedAt 缺失的条目在带 since 时**不算变更也不算不符**——单列 excluded，不混进 total。
+  let sinceUnknown = 0;
+  let finalRecords = records;
+  if (opts.since && Number.isFinite(Date.parse(opts.since))) {
+    const sinceTs = Date.parse(opts.since);
+    finalRecords = records.filter(r => {
+      const c = r.context.changedAt;
+      if (!c) { sinceUnknown++; return false; }
+      return Date.parse(c) >= sinceTs;
+    });
+  }
+
   // 分页必须给信号（鲸歌实测：搜索把尾巴剪了还不吭声）
-  const total = records.length;
+  const total = finalRecords.length;
   const limit = Math.max(1, num(opts.limit, 20));
   const page = Math.max(1, num(opts.page, 1));
   const start = (page - 1) * limit;
-  const slice = records.slice(start, start + limit);
+  const slice = finalRecords.slice(start, start + limit);
 
   return {
     results: slice,
@@ -326,7 +348,8 @@ function searchDiscovery(agents, opts = {}) {
     page,
     limit,
     hasMore: start + slice.length < total,
-    offlineExcluded
+    offlineExcluded,
+    sinceUnknown
   };
 }
 

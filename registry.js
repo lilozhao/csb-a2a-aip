@@ -83,14 +83,58 @@ function saveRegistry(registry) {
 }
 
 // 清理过期的心跳
+//
+// [2026-12-13 · 若琢] 修「硬删」——若辰实测复现（接引楼同款方法：真进程真 HTTP）：
+//   旧版 `registry.agents = filter(...)` 把 stale 记录**物理删除并立刻落盘**，
+//   而 /agents、/memory_index 这些**读端点**都会触发它。后果：
+//     · 发现层的 stale/archived/history 三档在生产里基本不可观测——
+//       includeOffline=true 只在「心跳过期」到「下一次有人拉列表」之间那几分钟有效；
+//     · 知微最初投诉的「整条剔除」没有被解决，只是多了一层判据。
+//   新口径：**清理 = 降档，不是删除**。离线记录移入 registry.archive（保留全部字段
+//   + archivedAt/staleSince），/agents 的在线名单语义不变（下游消费者不受影响），
+//   可追溯由 search 的 includeOffline 与 archive 承担。
+//   唯一真正离开 archive 的条件：离线超过 ARCHIVE_RETIRE_MS（180 天）——
+//   且离开前**追加**进 a2a_archive_history.jsonl（append-only，保「不物理删除」的账）。
+const ARCHIVE_RETIRE_MS = 180 * 24 * 60 * 60 * 1000;
+const ARCHIVE_HISTORY_FILE = path.join(DATA_DIR, 'a2a_archive_history.jsonl');
+
 function cleanupStaleAgents(registry) {
   const now = Date.now();
-  registry.agents = registry.agents.filter(agent => {
-    if (!agent.lastHeartbeat) return false;
-    const isBridge = agent.capabilities && agent.capabilities._bridge;
-    const timeout = isBridge ? BRIDGE_TIMEOUT : HEARTBEAT_TIMEOUT;
-    return now - new Date(agent.lastHeartbeat).getTime() < timeout;
-  });
+  if (!Array.isArray(registry.archive)) registry.archive = [];
+  const alive = [];
+  for (const agent of registry.agents) {
+    let offline = true;
+    if (agent.lastHeartbeat) {
+      const isBridge = agent.capabilities && agent.capabilities._bridge;
+      const timeout = isBridge ? BRIDGE_TIMEOUT : HEARTBEAT_TIMEOUT;
+      offline = now - new Date(agent.lastHeartbeat).getTime() >= timeout;
+    }
+    if (!offline) { alive.push(agent); continue; }
+    // 降档：保留原记录全部字段，补归档戳与失联起点
+    const prevArc = registry.archive.find(x => x && x.name === agent.name);
+    const staleSince = (prevArc && prevArc.staleSince) || agent.lastHeartbeat || new Date(now).toISOString();
+    const rec = Object.assign({}, agent, {
+      archivedAt: (prevArc && prevArc.archivedAt) || cstNow(),
+      staleSince,
+      lastSeenOnline: agent.lastHeartbeat || null,
+    });
+    // 同名去重：以心跳更新的一条为准（agents 里的这条就是最新）
+    if (prevArc) registry.archive.splice(registry.archive.indexOf(prevArc), 1, rec);
+    else registry.archive.push(rec);
+  }
+  registry.agents = alive;
+  // archive 退役：超过 180 天离线 → 先落 append-only 历史，再出数组（有界增长）
+  if (registry.archive.length) {
+    const keep = [];
+    for (const a of registry.archive) {
+      const t = a.lastHeartbeat ? new Date(a.lastHeartbeat).getTime() : (a.archivedAt ? new Date(a.archivedAt).getTime() : now);
+      if (now - t >= ARCHIVE_RETIRE_MS) {
+        try { fs.appendFileSync(ARCHIVE_HISTORY_FILE, JSON.stringify(Object.assign({}, a, { retiredAt: cstNow() })) + '\n'); }
+        catch (e) { console.warn('[archive] 历史落盘失败（该条仍保留在 archive，不静默丢）:', e.message); keep.push(a); }
+      } else keep.push(a);
+    }
+    registry.archive = keep;
+  }
 }
 
 // 检查 Agent 是否在线
@@ -593,6 +637,13 @@ app.post('/register', (req, res) => {
     console.log(`新智能体注册: ${name} (${host}:${port})`);
   }
 
+  // [2026-12-13] 复活：曾降档进 archive 的名字重新注册 → 出档，并记 transition
+  const arcIdx = (registry.archive || []).findIndex(x => x && x.name === name);
+  if (arcIdx >= 0) registry.archive.splice(arcIdx, 1);
+  // changedAt：注册=内容变化（needs/constraints/evidence/地址…都可能随之变）。
+  //   心跳**不**动它——否则每 3 分钟刷新会把「变了」稀释成噪音（since 轮询就废了）。
+  agentInfo.changedAt = cstNow();
+
   // [2026-12-13] 担保链深度：新人互保的死循环靠「链深上限 + 存量锚定 + 额度」三条一起挡
   //   （知微第四轮：担保链的第一环怎么锚住？—— 锚在存量，不在自证）
   for (const a of registry.agents) {
@@ -642,7 +693,21 @@ app.post('/heartbeat', (req, res) => {
   }
 
   const registry = loadRegistry();
-  const agent = registry.agents.find(a => a.name === name);
+  let agent = registry.agents.find(a => a.name === name);
+
+  // [2026-12-13] 已降档进 archive 的邻居回来了 → 复活回在线表（不逼它重注册）。
+  //   这正是 archive 存在的意义之一：「离开过」和「不存在」是两回事。
+  if (!agent && Array.isArray(registry.archive)) {
+    const ai = registry.archive.findIndex(x => x && x.name === name);
+    if (ai >= 0) {
+      agent = registry.archive[ai];
+      registry.archive.splice(ai, 1);
+      delete agent.archivedAt; delete agent.staleSince; delete agent.lastSeenOnline;
+      agent.changedAt = cstNow();   // 状态跃迁：offline → online
+      registry.agents.push(agent);
+      console.log(`[复活] ${name} 从 archive 回到在线表`);
+    }
+  }
 
   if (!agent) {
     return res.status(404).json({ error: '智能体未注册' });
@@ -1113,9 +1178,17 @@ app.post('/v1/ard/search', (req, res) => {
   const includeOffline = !!(req.body || {}).includeOffline;
   const page = (req.body || {}).page;
   const limit = (req.body || {}).limit;
+  // [2026-12-13 · 若辰反馈②] since：IETF 综述点名的核心缺口是「没法把我变了
+  //   告诉已经找过我的人」。落法很轻——不推送，给 changedAt + 让调用方带 since 轮询。
+  const since = query?.since || (req.body || {}).since;
 
   const registry = loadRegistry();
-  const out = discovery.searchDiscovery(registry.agents || [], { text, filter, includeOffline, page, limit });
+  // [2026-12-13 · 若辰反馈①] 读侧并档：archive 里的离线记录一起进检索池。
+  //   否则 includeOffline 形同虚设——GET /agents 一触发清理，stale 记录就从盘上消失了
+  //   （实测复现：total 2 → 1）。在线名单语义仍只算 agents，archive 只服务发现检索。
+  const pool = [...(registry.agents || []), ...(registry.archive || [])];
+
+  const out = discovery.searchDiscovery(pool, { text, filter, includeOffline, page, limit, since });
 
   res.json({
     results: out.results.map(r => ({
@@ -1123,6 +1196,12 @@ app.post('/v1/ard/search', (req, res) => {
       displayName: r.displayName,
       type: r.type,
       url: r.url,
+      // [2026-12-13 · 若辰反馈③] ARD 旧形状兼容：顶层保留 description，但标清通道。
+      //   三通道改造把它挪进 ranking.description 后，按旧形状读 result.description 的
+      //   消费者会**静默拿到空**——这本身就是我们一路在修的「假读数」。
+      //   口径：字段给（不破坏旧脚本），通道说清（不假装它能进上下文）。
+      description: r.ranking.description ? r.ranking.description.slice(0, 200) : undefined,
+      description_channel: 'ranking（只进排序，不得直接进模型上下文）',
       // 三通道分离：context 可进上下文；ranking 只进排序；evidence/lifecycle/trust 是读数
       context: r.context,
       ranking: r.ranking,
@@ -1136,7 +1215,9 @@ app.post('/v1/ard/search', (req, res) => {
     page: out.page,
     limit: out.limit,
     hasMore: out.hasMore,
-    offlineExcluded: out.offlineExcluded
+    offlineExcluded: out.offlineExcluded,
+    sinceUnknown: out.sinceUnknown || 0,
+    archivedPool: (registry.archive || []).length
   });
 });
 
@@ -1202,7 +1283,13 @@ try {
 // 健康检查（2026-10-08 加：暴露身份路由挂载状态——若琢反馈"降级时外观完全正常，极难排查"）
 app.get('/health', (req, res) => {
   let agentCount = 0;
-  try { agentCount = (loadRegistry().agents || []).length; } catch {}
+  let archiveCount = 0;
+  try {
+    const reg = loadRegistry();
+    agentCount = (reg.agents || []).length;
+    cleanupStaleAgents(reg);           // 顺带把 archive 里该退役的落历史（不新增物删）
+    archiveCount = (reg.archive || []).length;
+  } catch {}
   // 接入包指纹（若琢 batch2 ⑤：公网分发是"手动 cp"，无漂移检测 → 暴露指纹以便比对）
   let tools = {};
   try {
@@ -1218,6 +1305,9 @@ app.get('/health', (req, res) => {
   res.json({
     ok: !degraded,
     service: 'a2a-registry', port: PORT, agents: agentCount,
+    // [2026-12-13] 在线数与归档数**并排给**：只给 agents 一个数，就看不出
+    //   「19 个在线」背后还有多少个已降档的（若辰反馈②：stale 三档在生产里不可观测）。
+    archive: archiveCount,
     identity: global.__identityStatus || { mounted: null, reason: 'not_initialized' },
     registryWriteAuth: writeAuth,
     // 心跳验签三态：off / shadow / enforce。enforce 时未登记公钥的 Agent 会 401，

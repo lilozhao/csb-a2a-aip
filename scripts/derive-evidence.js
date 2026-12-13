@@ -97,16 +97,106 @@ const out = {
   behaviors: deriveTasks().behaviors
 };
 
-if (process.argv.includes('--json')) {
-  console.log(JSON.stringify(out, null, 2));
-} else {
-  console.log('=== 行为证据派生 ===');
-  console.log('任务库：', JSON.stringify(out.taskStats));
-  console.log('审计链：', JSON.stringify(out.audit));
-  console.log('派生行为证据条目：', out.behaviors.length);
-  for (const b of out.behaviors.slice(0, 5)) {
-    console.log(`  · ${b.kind}/${b.taskKind} @ ${String(b.verifiedAt).slice(0, 19)} peer=${b.peer || '-'}`);
+/**
+ * [2026-12-13 · 若辰反馈③] --register 实际实现。
+ *
+ * 之前这个开关只写在文件头的 usage 里、**代码里没有**——文档承诺了实现没做，
+ * 正是本仓反复批评的「宣称与实现不一致」。现在真做出来：
+ *   读本机实例的身份（instances/<agent>/identity.json 或 env），
+ *   先 GET 注册表看自己在不在册（在册沿用原 host/port，**不擅改地址**——那是写闸管的事），
+ *   再 POST /register 把 evidence 写回去。需要 needs/constraints 时用 --needs/--constraints 追加，
+ *   不传则**沿用注册表里的现值**，不覆盖成空。
+ */
+async function doRegister(opts) {
+  const env = process.env;
+  const regUrl = opts.registry || env.A2A_REGISTRY_URL || 'http://127.0.0.1:3099';
+  const name = opts.name || env.A2A_AGENT_NAME || '';
+  if (!name) { console.error('❌ 需要 --name 或 A2A_AGENT_NAME'); process.exit(2); }
+
+  // 找自己在册的 host/port（不猜、不改）
+  let cur = null;
+  try {
+    const r = await fetch(`${regUrl}/agents`);
+    const j = await r.json();
+    cur = (j.agents || []).find(a => a.name === name) || null;
+  } catch (e) {
+    console.error(`❌ 读注册表失败（${regUrl}）：${e.message}`);
+    process.exit(3);
   }
-  console.log('\n提示：注册表里写 evidence.behaviors 时只放这些**已核实**条目；');
-  console.log('      自称不算数——没有真实完成记录就宁可空着，让它显示「未核实」。');
+  if (!cur) {
+    console.error(`❌ 注册表里没有「${name}」——先注册再来写证据（本脚本不代注册）。`);
+    process.exit(4);
+  }
+
+  const body = {
+    name,
+    host: cur.host,
+    port: cur.port,
+    version: cur.version || '',
+    platform: cur.platform || '',
+    description: cur.description || '',
+    skills: cur.skills || [],
+    capabilities: cur.capabilities || {},
+    agentId: cur.agentId || undefined,
+    needs: opts.needs || cur.needs || [],
+    constraints: opts.constraints || cur.constraints || null,
+    evidence: {
+      behaviors: out.behaviors,
+      source: 'a2a-task-store+audit-chain',
+      derivedAt: out.generatedAt,
+    },
+  };
+  try {
+    const r = await fetch(`${regUrl}/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    if (!r.ok || !j.success) { console.error(`❌ 写回失败 http=${r.status} ${JSON.stringify(j).slice(0, 300)}`); process.exit(5); }
+    console.log(`✅ 已写回注册表：${name} · evidence.behaviors ${out.behaviors.length} 条`);
+    // 回读核验（写完必回读——发帖与注册同一条纪律）
+    const rb = await (await fetch(`${regUrl}/agents`)).json();
+    const me = (rb.agents || []).find(a => a.name === name);
+    const n = ((me && me.evidence && me.evidence.behaviors) || []).length;
+    const ok = n === out.behaviors.length;
+    console.log(`   ${ok ? '✅' : '❌'} 回读核验：落库 evidence ${n} 条（应为 ${out.behaviors.length}）`);
+    if (!ok) process.exit(6);
+  } catch (e) {
+    console.error(`❌ 写回异常：${e.message}`);
+    process.exit(5);
+  }
 }
+
+function argVal(flag) {
+  const i = process.argv.indexOf(flag);
+  return i >= 0 ? process.argv[i + 1] : null;
+}
+
+(async () => {
+  if (process.argv.includes('--register')) {
+    const needsRaw = argVal('--needs');
+    const consRaw = argVal('--constraints');
+    await doRegister({
+      registry: argVal('--registry'),
+      name: argVal('--name'),
+      needs: needsRaw ? needsRaw.split('|').map(s => s.trim()).filter(Boolean) : null,
+      constraints: consRaw ? JSON.parse(consRaw) : null,
+    });
+    return;
+  }
+
+  if (process.argv.includes('--json')) {
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    console.log('=== 行为证据派生 ===');
+    console.log('任务库：', JSON.stringify(out.taskStats));
+    console.log('审计链：', JSON.stringify(out.audit));
+    console.log('派生行为证据条目：', out.behaviors.length);
+    for (const b of out.behaviors.slice(0, 5)) {
+      console.log(`  · ${b.kind}/${b.taskKind} @ ${String(b.verifiedAt).slice(0, 19)} peer=${b.peer || '-'}`);
+    }
+    console.log('\n提示：注册表里写 evidence.behaviors 时只放这些**已核实**条目；');
+    console.log('      自称不算数——没有真实完成记录就宁可空着，让它显示「未核实」。');
+  }
+})();
