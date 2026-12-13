@@ -84,6 +84,19 @@ const REMEDIATIONS = Object.freeze({
     fixable_by: 'both',
     next_step: '确认这枚票是签给本实例的：签发时 aud 必须等于目标 Agent 的 agent_id（或显式写 *）。签错对象就重新签一枚给正确的接收方',
   },
+  // [2026-12-03] csb-security v1.2.0（A-02/A-03）新增的三种拒绝码
+  audience_wildcard_forbidden: {
+    fixable_by: 'caller',
+    next_step: 'aud 不允许写 "*"（通配令牌等于任何人都能用）。请为每个接收方单独签发一枚票，aud 填它的 agent_id',
+  },
+  ttl_too_long: {
+    fixable_by: 'caller',
+    next_step: '缩短有效期后重签：exp - iat 不得超过接收方允许的上限（默认 3600s，建议 300s 以内）。长任务请分段签发，不要拉长单票',
+  },
+  issuer_mismatch: {
+    fixable_by: 'caller',
+    next_step: '令牌的 iss 必须是你自己：请用本 Agent 的 AID 私钥签发，别把别人的票转发出来。若确实是代发，请让对方直接把票签给最终接收方',
+  },
   missing_jti: {
     fixable_by: 'caller',
     next_step: '签发时带上 jti（唯一 id，建议随机 12 字节 hex）；缺 jti 无法防重放，本协议拒收',

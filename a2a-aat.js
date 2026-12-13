@@ -32,6 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const AAT_TTL = 300;              // 5 分钟
 const AAT_MAX_DRIFT = 300;        // iat 偏差上限
@@ -102,7 +103,7 @@ let _jtiLastWriteError = null;
 function _persistJti(jti, exp) {
   try {
     fs.mkdirSync(path.dirname(AAT_JTI_FILE), { recursive: true });
-    fs.appendFileSync(AAT_JTI_FILE, JSON.stringify({ jti, exp, at: new Date().toISOString() }) + '\n');
+    fs.appendFileSync(AAT_JTI_FILE, JSON.stringify({ jti, exp, at: cstNow() }) + '\n');
   } catch (e) {
     _jtiWriteFailures++;
     _jtiLastWriteError = e.message;
@@ -577,6 +578,10 @@ function verifyInbound(sender, { expectedAudience } = {}) {
             + (mapped ? `（对应已固定 Agent: ${stripEmojiSafe(mapped.name)}）` : '')
             + ' —— 声称来源与签名身份不一致，拒绝',
         ),
+        // [2026-12-03] 失败分支一律带指纹：否则事后分不清「换了钥」还是「同一把钥我配错」。
+        //   bad_signature 分支早就带了，这条漏了 —— 12-03 探针实测 envelope 里 fingerprint=null 才发现。
+        issuer: r.payload ? r.payload.iss : iss,
+        keyFingerprint: _kp(pinned.key),
       };
     }
     console.warn(`[AAT] ℹ️ sender.url(${senderHost}) 是回环地址，不作为身份线索；按签名主体 ${r.payload.iss} 认定`);

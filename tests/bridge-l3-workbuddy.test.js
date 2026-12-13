@@ -20,6 +20,9 @@ const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-l3-'));
 process.env.A2A_BRIDGE_WRITE_SAFE_ROOT = path.join(TMP_ROOT, 'bridge-scratch');
 process.env.A2A_BRIDGE_CONFIRM_DIR = path.join(TMP_ROOT, 'bridge-confirms');
 process.env.A2A_BRIDGE_CONFIRM_TOKEN = 'test-token-l3';
+// 2026-12-03：本用例只考 WorkBuddy 适配器，必须显式指定，否则按 identity 选到 openclaw
+// → 走 gateway 投递、不写 pending 文件，②③ 恒红（与代码无关的测试前提缺失）。
+process.env.A2A_BRIDGE_ADAPTER = 'workbuddy';
 
 const bridge = require('../a2a-bridge-core');
 const confirm = require('../a2a-bridge-confirm');
@@ -106,7 +109,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(res.artifact && res.artifact.path && res.artifact.sha256, '回执应含 path/sha256');
     assert.ok(fs.existsSync(sandboxFile()), '文件应已落在沙箱');
     assert.strictEqual(fs.readFileSync(sandboxFile(), 'utf8').trim(), nonce, '内容应与 nonce 一致');
-    assert.ok(!res.artifact.path.includes('/tmp/'), '不得落在真实系统目录');
+    // 2026-12-03：判据改为「必须在沙箱根之内」。原来断言「不含 /tmp/」在 Linux 上必假红
+    // （os.tmpdir() 就是 /tmp，测试自己的临时根也在 /tmp 下），属判据筛错列。
+    const relToRoot = path.relative(adapter.writeSafeRoot(), res.artifact.path);
+    assert.ok(!relToRoot.startsWith('..') && !path.isAbsolute(relToRoot), `落点必须在沙箱根内，实际 ${res.artifact.path}`);
   });
 
   await t('③ L3 拒绝路径：拒绝 → 不落盘，回执含拒绝原因', async () => {

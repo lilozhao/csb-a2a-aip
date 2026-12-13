@@ -41,6 +41,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 审计落点：默认在仓内 logs/（各实例自带，互不干扰）；可用 env 覆盖
 const ROOT = __dirname;
@@ -312,7 +313,7 @@ function findAudit(auditId, opts = {}) {
 }
 function recordFail(input, problems, file) {
   return appendJsonl(file || FAIL_LOG, {
-    ts: new Date().toISOString(),
+    ts: cstNow(),
     event: 'warm_reject_contract_violation',
     problems,
     input: sanitize(input),

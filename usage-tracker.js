@@ -21,6 +21,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const LOG_DIR = process.env.A2A_USAGE_LOG_DIR
   || path.join(__dirname, 'logs');
@@ -55,7 +56,7 @@ function track(info) {
   const estTotalTokens = Math.round((sysLen + userLen + completionLen) / 1.6);
 
   const entry = {
-    ts: new Date().toISOString(),
+    ts: cstNow(),
     adapter: info.adapter || '?',
     agent: info.identity?.name || '?',
     sysLen,

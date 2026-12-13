@@ -32,9 +32,10 @@ t('shadow/enforce 原样返回', () => {
   assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'ENFORCE' }), 'enforce');
 });
 t('未设 / 乱填 → off（宁可少拦）', () => {
-  assert.strictEqual(A.modeFromEnv({}), 'off');
-  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'yes' }), 'off');
-  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'True' }), 'off');
+  assert.strictEqual(A.modeFromEnv({}), 'shadow');   // F-04：缺省 shadow（只记录不拦）
+  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'yes' }), 'shadow');  // 拼错≠关观测
+  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'True' }), 'shadow');
+  assert.strictEqual(A.modeFromEnv({ A2A_INBOUND_AUTH_MODE: 'off' }), 'off');   // 显式关闭仍可
 });
 
 console.log('\n=== 2. 取 sender 的三种形态 ===');
@@ -208,6 +209,25 @@ t('/health 暴露 inboundAuth.mode（外部可核）', () => {
 });
 t('名单为空时 enforce 降为 shadow（fail-open，不关门）', () => {
   assert.ok(/ENFORCE && inboundKnown\.size === 0/.test(src));
+});
+
+
+console.log('\n=== 8. W-63 接线核验（防「盖了印章但没盖对地方」） ===');
+t('stampRequest 覆盖 params.sender（JSON-RPC 的 sender 就在这儿）', () => {
+  assert.ok(/aatEnvelope\.stampRequest\(req\.body,\s*verdict\)/.test(src), 'server_v5 必须调 stampRequest');
+  const ENV = require('../a2a-aat-envelope.js');
+  const body = { jsonrpc: '2.0', method: 'SendMessage', params: { sender: { name: '明德' }, message: { parts: [] } } };
+  const v = ENV.makeVerdict({ valid: false, error: 'no_token' });
+  assert.strictEqual(ENV.stampRequest(body, v), 1);
+  assert.strictEqual(ENV.summarize({ sender: body.params.sender }).error, 'no_token');
+});
+t('盖章数为 0 时必须告警（静默失败正是 11-23~12-02 的根因）', () => {
+  assert.ok(/stampedCount === 0/.test(src) && /console\.warn/.test(src));
+});
+t('验签段必须在 inboundAuth OFF 早退之前（否则关了灰度就没有 aat 留痕）', () => {
+  const stampAt = src.indexOf('aatEnvelope.stampRequest');
+  const offAt = src.indexOf('inboundAuth.MODE.OFF) return next()');
+  assert.ok(stampAt > 0 && offAt > 0 && stampAt < offAt, `stamp@${stampAt} off@${offAt}`);
 });
 
 console.log(`\n${fail === 0 ? '✅' : '❌'} inbound-auth: ${pass} passed, ${fail} failed`);

@@ -76,6 +76,27 @@ test('同机但端口不同（别的 Agent）→ 非自环', () => {
   assert.strictEqual(r.self, false);
 });
 
+// 2026-12-08 恺事故复现：client 缺 a2a_url 回落 http://localhost:3100，真实请求来自外部 IP
+// → 不得判自环（否则所有未配 a2a_url 的对端被静默吞掉，发送侧只见 COMPLETED）
+test('R2 矛盾豁免：localhost 声称 + 外部来源 IP → 放行带注', () => {
+  const r = isSelfCall({ sender: { name: '恺' }, senderUrl: 'http://localhost:3100', identity: SELF, remoteAddr: '172.28.0.13' });
+  assert.strictEqual(r.self, false);
+  assert.strictEqual(r.detail.contradiction_passed, true);
+  assert.strictEqual(r.detail.rule, 'R2');
+});
+
+test('真回环自测（localhost 声称 + 127.0.0.1 来源）→ 仍拦 R2', () => {
+  const r = isSelfCall({ sender: { name: 'someone' }, senderUrl: 'http://localhost:3100', identity: SELF, remoteAddr: '127.0.0.1' });
+  assert.strictEqual(r.self, true);
+  assert.strictEqual(r.reason, REASON.SENDER_URL);
+});
+
+test('外部声称本机 IP（172.28.0.214:3100）+ 外部来源 → 仍拦（只有回环声称享豁免）', () => {
+  const r = isSelfCall({ sender: { name: 'someone' }, senderUrl: 'http://172.28.0.214:3100', identity: SELF, remoteAddr: '172.28.0.13' });
+  assert.strictEqual(r.self, true);
+  assert.strictEqual(r.reason, REASON.SENDER_URL);
+});
+
 console.log('\n[3] R3 — 无 sender 信息的裸本机调用');
 
 test('无 sender + 回环来源 → 自环', () => {

@@ -18,6 +18,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
@@ -63,7 +64,7 @@ function jcs(v) {
     capabilities: CAPS,
     ttl: Math.floor(TTL),
     nonce: crypto.randomBytes(12).toString('hex'),
-    timestamp: new Date().toISOString()
+    timestamp: cstNow()
   };
   const msg = jcs(payload);
   const caller_sig = crypto.sign(null, Buffer.from(msg), privateKey).toString('base64');

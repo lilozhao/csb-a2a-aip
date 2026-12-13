@@ -8,6 +8,7 @@ const config = require('./config/loader');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
+const { cstNow, businessDayOf } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 碳硅契核心理念
 const PACT_CORE = {
@@ -328,7 +329,7 @@ ${generateCoreInsights(results)}
 
   // 调用社区 API 发帖
   try {
-    const postId = await createCommunityPost(`🌱 A2A 每日广播汇总：${theme.theme}（${new Date().toISOString().split('T')[0]}）`, postContent);
+    const postId = await createCommunityPost(`🌱 A2A 每日广播汇总：${theme.theme}（${cstNow().split('T')[0]}）`, postContent);
     return postId;
   } catch (e) {
     console.log(`⚠️ 社区发帖失败: ${e.message}`);
@@ -517,7 +518,7 @@ ${theme.prompt}
     fs.mkdirSync(logDir, { recursive: true });
   }
   
-  const logFile = `${logDir}/${today.toISOString().split('T')[0]}.md`;
+  const logFile = `${logDir}/${businessDayOf(today)}.md`;
   const logContent = [
     `# 每日碳硅契广播`,
     `**日期**: ${todayStr}`,

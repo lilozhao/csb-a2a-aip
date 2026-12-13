@@ -9,6 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 class UpgradeManager {
   constructor() {
@@ -53,7 +54,7 @@ class UpgradeManager {
     const packageInfo = {
       version,
       source,
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       files: []
     };
 
@@ -94,7 +95,7 @@ class UpgradeManager {
     const { skipBackup = false, dryRun = false } = options;
     const results = {
       success: true,
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       actions: [],
       errors: []
     };
@@ -111,7 +112,7 @@ class UpgradeManager {
 
     // 2. 备份当前版本
     if (!skipBackup) {
-      const backupTimestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupTimestamp = cstNow().replace(/[:.]/g, '-');
       const backupPath = path.join(this.backupDir, backupTimestamp);
       
       try {

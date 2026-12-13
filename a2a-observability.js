@@ -15,6 +15,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ============================================
 // 指标收集器 (Prometheus 兼容)
@@ -115,7 +116,7 @@ class AuditLogger {
 
   record(event) {
     const entry = {
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       traceId: event.traceId || 'unknown',
       event: event.event || 'unknown',
       agent: event.agent || 'unknown',

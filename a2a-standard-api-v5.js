@@ -1266,10 +1266,24 @@ class A2AStandardAPI {
 
 
   _clientIp(req) {
-    // 增强 IP 提取: x-forwarded-for > req.ip > remoteAddress
+    // [F-11 / 2026-12-02] 原来**无条件**采信 X-Forwarded-For 的第一个值 ——
+    //   那是客户端可自填的请求头。后果：换 XFF 就换了一个限流桶，限流形同虚设。
+    //   本仓没有 app.set('trust proxy')，所以 req.ip 本身就是 socket 地址（可信）。
+    //   新口径：只有直连来源在 A2A_TRUSTED_PROXIES 白名单里，才采信 XFF；
+    //   否则一律用 socket 地址。白名单默认只含本机（frp/本地代理场景）。
+    const socketIp = (req.socket && req.socket.remoteAddress)
+      || (req.connection && req.connection.remoteAddress)
+      || req.ip || '';
     const xff = req.headers['x-forwarded-for'];
-    if (xff) return xff.split(',')[0].trim();
-    return req.ip || req.connection?.remoteAddress || 'unknown';
+    if (xff && isTrustedProxy(socketIp)) {
+      const chain = String(xff).split(',').map((x) => x.trim()).filter(Boolean);
+      // 从右往左取第一个"非可信代理"的地址 = 真实客户端（标准做法，防追加伪造）
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (!isTrustedProxy(chain[i])) return chain[i];
+      }
+      return chain[chain.length - 1] || socketIp || 'unknown';
+    }
+    return socketIp || 'unknown';
   }
 
   _isContentTypeSupported(mimeType) {
@@ -1301,16 +1315,81 @@ class A2AStandardAPI {
 // ============================================
 // 流量控制器 (A2A-019)
 // ============================================
+/**
+ * [F-11] 可信代理判定：默认只认回环 + 私网里的本机。
+ * 用 A2A_TRUSTED_PROXIES（逗号分隔 CIDR 或精确 IP）覆盖。
+ * 判据：不在名单里 → XFF 一律不采信，用 socket 地址。
+ */
+const TRUSTED_PROXIES = (() => {
+  const raw = process.env.A2A_TRUSTED_PROXIES;
+  const list = raw ? String(raw).split(',').map((x) => x.trim()).filter(Boolean) : [];
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost', ...list];
+})();
+const LOOPBACK_RE = /^(127\.|::1$|::ffff:127\.)/;
+function ipToLong(ip) {
+  const parts = String(ip).replace(/^::ffff:/i, '').split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const p of parts) {
+    const v = Number(p);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n;
+}
+function matchCidr(ip, cidr) {
+  const [base, bitsStr] = String(cidr).split('/');
+  if (!bitsStr) return ip === base || ip.replace(/^::ffff:/i, '') === base;
+  const bits = Number(bitsStr);
+  const a = ipToLong(ip); const b = ipToLong(base);
+  if (a == null || b == null || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+  return (a & mask) === (b & mask);
+}
+function isTrustedProxy(ip) {
+  if (!ip) return false;
+  const clean = String(ip).replace(/^::ffff:/i, '');
+  if (LOOPBACK_RE.test(clean) || clean === '::1') return true;
+  return TRUSTED_PROXIES.some((entry) => matchCidr(ip, entry));
+}
+
 class RateLimiter {
   constructor(options = {}) {
     this.maxRequests = options.maxRequests || 60;
     this.windowMs    = options.windowMs    || 60000;
     this.buckets     = new Map();
+    // [F-11 / 2026-12-02] 原来 cleanup() 定义了但**没有任何调用点**（实查：仅
+    //   a2a-server-adapter.js 调，主路径 server_v5 不调）→ 每个新 key 永久驻留 Map，
+    //   而 key 来自客户端可控的 XFF：远程可无限撑大内存。
+    //   现在：① 桶数硬上限（满了先清过期，仍满则拒绝新 key，不再无界增长）
+    //        ② 自带定时器回收（unref，不阻止进程退出）
+    this.maxBuckets  = options.maxBuckets || Number(process.env.A2A_RATE_MAX_BUCKETS) || 50000;
+    this.evictions   = 0;
+    this.rejections  = 0;
+    if (options.autoCleanup !== false) {
+      const t = setInterval(() => this.cleanup(), Math.max(30000, this.windowMs));
+      if (t.unref) t.unref();
+      this._timer = t;
+    }
   }
 
   allow(clientId) {
     const now = Date.now();
-    const bucket = this.buckets.get(clientId) || { count: 0, windowStart: now };
+    let bucket = this.buckets.get(clientId);
+    if (!bucket) {
+      // 容量兜底：先回收，仍超限 → 拒绝新键（诚实拒绝 > OOM）
+      if (this.buckets.size >= this.maxBuckets) {
+        this.cleanup();
+        if (this.buckets.size >= this.maxBuckets) {
+          this.rejections++;
+          if (this.rejections === 1 || this.rejections % 1000 === 0) {
+            console.warn(`[RateLimiter] 桶已满（${this.buckets.size}/${this.maxBuckets}），拒绝新键 —— 可能是伪造 XFF 刷键`);
+          }
+          return false;
+        }
+      }
+      bucket = { count: 0, windowStart: now };
+    }
     if (now - bucket.windowStart > this.windowMs) { bucket.count = 0; bucket.windowStart = now; }
     bucket.count++;
     this.buckets.set(clientId, bucket);
@@ -1324,13 +1403,26 @@ class RateLimiter {
 
   cleanup() {
     const now = Date.now();
+    let removed = 0;
     for (const [k, b] of this.buckets) {
-      if (now - b.windowStart > this.windowMs * 2) this.buckets.delete(k);
+      if (now - b.windowStart > this.windowMs * 2) { this.buckets.delete(k); removed++; }
     }
+    this.evictions += removed;
+    return removed;
   }
 
   getStats() {
-    return { totalClients: this.buckets.size, windowMs: this.windowMs, maxRequests: this.maxRequests };
+    return {
+      totalClients: this.buckets.size,
+      windowMs: this.windowMs,
+      maxRequests: this.maxRequests,
+      // [F-11] 泄漏可见化：桶数/上限/回收数/因满拒绝数
+      maxBuckets: this.maxBuckets,
+      evictions: this.evictions,
+      capacityRejections: this.rejections,
+      buckets: this.buckets.size,
+      enabled: true,
+    };
   }
 }
 

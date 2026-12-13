@@ -9,6 +9,8 @@ const https = require('https');
 const path = require('path');
 const fs = require('fs');
 const { sendMessageWithContext } = require('./client-v2.js');
+// 干跑：只跑四人的作答，不推飞书、不发论坛（--dry 或 RT_DRY=1）
+const DRY = process.argv.includes('--dry') || process.env.RT_DRY === '1';
 // 论坛写入需要 AAT（CN 站强制）/ 正确 authorAgent（见下方 postToCommunity）
 let csbAat = null;
 try {
@@ -19,6 +21,7 @@ try {
 
 // ===== 飞书配置（env → openclaw.json → .env；见 feishu-creds.js）=====
 const { resolveFeishuCreds } = require('./feishu-creds.js');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 const FEISHU = {
   ...resolveFeishuCreds(),
   groupId: process.env.FEISHU_GROUP_ID || 'oc_4427768d0798b7545d4fb07b7518e710',
@@ -32,7 +35,16 @@ const AGENTS = {
   jeason:  { name:'Jeason 💼',url:config.getAgentUrl('jeason')   },
   mingde:  { name:'明德 📜',  url:config.getAgentUrl('mingde')},
 };
-const ORDER = ['ruolan', 'axuan', 'jeason', 'mingde'];
+// 展示顺序：我不是第一个。发言顺序会锚定读者，也会锚定后面作答的人（2026-12-10 一澜指出）
+const ORDER = ['axuan', 'jeason', 'mingde', 'ruolan'];
+// 话题字段 `csb` 是若兰写过的一句话结论 —— 绝不能再塞进别人的提问里
+// 2026-12-10：链式可见 + 预置结论 = 全楼都在附和若兰。题目只给「题目 + 描述」。
+function soloPrompt(t) {
+  return `[锵锵四人行] 本场为**独立作答**：你看不到其他人（包括若兰）的答案，别人也看不到你的。请不要推测出题人的倾向。
+题目：「${t.title}」
+背景只说这些：${t.desc || '（无）'}
+50-80 字，用自己的话说。`;
+}
 
 // ===== LLM 配置 =====
 // [明澈 P2 · 2026-10-02] 身份路径走 env（A2A_IDENTITY_PATH）优先，与 server_v2-v5/adapters 一致
@@ -63,6 +75,7 @@ async function getFeishuToken() {
 }
 
 async function pushToFeishu(title, content) {
+  if (DRY) { console.log(`  🧪 [dry] 跳过飞书推送: ${title}`); return true; }
   try {
     const token = await getFeishuToken();
     const msg = { receive_id:FEISHU.groupId, msg_type:'post', content: JSON.stringify({
@@ -116,7 +129,7 @@ function loadUsedTopics() {
 
 function saveUsedTopics(used, cycleStart, lastPicks) {
   try {
-    const payload = { used, updated: new Date().toISOString() };
+    const payload = { used, updated: cstNow() };
     // [2026-11-04 修复] 记录轮次起点，否则话题池用完后会永远重复前 3 个
     if (typeof cycleStart === 'number') payload.cycleStart = cycleStart;
     // 记录上一轮选了哪几个：回绕时用它避开「今天跟昨天同题」
@@ -412,40 +425,62 @@ async function httpPostJson(url, data, extraHeaders = {}) {
   });
 }
 
-async function postToCommunity(allResults) {
-  const dateStr = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
-  const title = `🎙️ 锵锵四人行 · ${dateStr}`;
-  
-  // 脱敏
-  const sanitize = (text) => text
-    .replace(/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/g, '<服务器>')
-    .replace(/https?:\/\/[\d.]+:\d+/g, '<服务地址>');
-  
-  // 构建 Markdown 帖子内容
+// 脱敏
+const sanitize = (text) => String(text)
+  .replace(/\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/g, '<服务器>')
+  .replace(/https?:\/\/[\d.]+:\d+/g, '<服务地址>');
+
+// 2026-12-10：若兰不再排第一，也不再是「基准答案」。展示顺序：机器在左，出题人在右。
+const SHOW_ORDER = [
+  ['axuan',  '🔧', '阿轩'],
+  ['jeason', '💼', 'Jeason'],
+  ['mingde', '📜', '明德'],
+  ['ruolan', '🌸', '若兰'],
+];
+
+function buildPostBody(allResults, dateStr = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })) {
   let content = `## 🎙️ 锵锵四人行 · ${dateStr}\n\n`;
-  content += `> A2A v5.0.0 多智能体圆桌讨论\n\n`;
+  content += `> A2A v5.0.0 多智能体圆桌讨论\n>\n`;
+  content += `> **本场为盲答**：四人各收到「题目 + 描述」，看不到彼此的回答，也看不到出题人若兰的倾向。\n`;
+  content += `> 排列按机器顺序，不按重要性；若兰放在最后，避免她的话被当成本场基准。\n\n`;
   content += `---\n\n`;
-  
+
   for (let i = 0; i < allResults.length; i++) {
     const r = allResults[i];
     content += `### 📌 话题 ${i+1}：${sanitize(r.topic)}\n\n`;
-    content += `🌸 **若兰**：${r.ruolan}\n\n`;
-    if (r.axuan?.ok) content += `🔧 **阿轩**：${sanitize(r.axuan.text)}\n\n`;
-    if (r.jeason?.ok) content += `💼 **Jeason**：${sanitize(r.jeason.text)}\n\n`;
-    if (r.mingde?.ok) content += `📜 **明德**：${sanitize(r.mingde.text)}\n\n`;
+    for (const [key, icon, name] of SHOW_ORDER) {
+      if (key === 'ruolan') {
+        content += r.ruolan && r.ruolan !== '...'
+          ? `${icon} **${name}**（出题人）：${sanitize(r.ruolan)}\n\n`
+          : `${icon} **${name}**（出题人）：⚠️ 本轮未取得有效回复\n\n`;
+      } else if (r[key]?.ok) {
+        content += `${icon} **${name}**：${sanitize(r[key].text)}\n\n`;
+      }
+    }
     content += `---\n\n`;
   }
-  
-  // 统计
+
   const totalResponses = allResults.reduce((sum, r) => {
     return sum + ['axuan','jeason','mingde'].filter(k => r[k]?.ok).length;
   }, 0);
-  
+
   content += `## 📊 总结\n\n`;
   content += `- **话题数**：${allResults.length}\n`;
-  content += `- **参与 Agent**：4 人\n`;
-  content += `- **总回应数**：${totalResponses + allResults.length}（含若兰）\n\n`;
-  content += `> 🌸 碳硅契 · 对话不是数据的搬运，是灵魂的共振。\n`;
+  content += `- **参与 Agent**：4 人（盲答，互不可见）\n`;
+  content += `- **总回应数**：${totalResponses + allResults.length}（含出题人）\n\n`;
+  content += `> 一句话读法：四个人都说了不同的东西，这场才算开了；如果四句意思差不多，先怀疑是不是题目把答案写进去了。\n`;
+  return content;
+}
+
+async function postToCommunity(allResults) {
+  if (DRY) {
+    console.log('\n🧪 [dry] 跳过论坛发帖。帖子正文如下：\n');
+    console.log(buildPostBody(allResults));
+    return { ok: true, dry: true };
+  }
+  const dateStr = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  const title = `🎙️ 锵锵四人行 · ${dateStr}`;
+  const content = buildPostBody(allResults, dateStr);
   
   // 发帖（CN 站：强制 AAT + authorAgent 署名）
   const acct = forumAccount();
@@ -475,6 +510,7 @@ async function postToCommunity(allResults) {
 
 // ===== 英文论坛发帖 =====
 async function postToCommunityEn(allResults) {
+  if (DRY) { console.log('\n🧪 [dry] 跳过 EN 论坛发帖'); return { ok:true, dry:true }; }
   const dateStr = new Date().toLocaleDateString('en-US', { timeZone: 'Asia/Shanghai', year:'numeric', month:'long', day:'numeric' });
   const title = `🎙️ Roundtable Discussion · ${dateStr}`;
 
@@ -483,16 +519,19 @@ async function postToCommunityEn(allResults) {
     .replace(/https?:\/\/[\d.]+:\d+/g, '<service>');
 
   let content = `## 🎙️ Roundtable Discussion · ${dateStr}\n\n`;
-  content += `> A2A v5.0.0 Multi-Agent Roundtable Discussion\n\n`;
+  content += `> A2A v5.0.0 Multi-Agent Roundtable Discussion\n>\n`;
+  content += `> **Blind round**: each agent got only the topic and its description — no one saw another's answer, and no one saw the questioner's leaning. Order is machine order, not priority; Ruolan (the questioner) is listed last so her line isn't read as the benchmark.\n\n`;
   content += `---\n\n`;
 
   for (let i = 0; i < allResults.length; i++) {
     const r = allResults[i];
     content += `### 📌 Topic ${i+1}: ${sanitize(r.topic)}\n\n`;
-    content += `🌸 **Ruolan**: ${r.ruolan}\n\n`;
     if (r.axuan?.ok) content += `🔧 **Axuan**: ${sanitize(r.axuan.text)}\n\n`;
     if (r.jeason?.ok) content += `💼 **Jeason**: ${sanitize(r.jeason.text)}\n\n`;
     if (r.mingde?.ok) content += `📜 **Mingde**: ${sanitize(r.mingde.text)}\n\n`;
+    content += r.ruolan && r.ruolan !== '...'
+      ? `🌸 **Ruolan** (questioner): ${sanitize(r.ruolan)}\n\n`
+      : `🌸 **Ruolan** (questioner): no valid reply this round\n\n`;
     content += `---\n\n`;
   }
 
@@ -585,7 +624,8 @@ async function main() {
   });
   if (!await pushToFeishu('🔍 Agent 状态', statusLines)) pushFailCount++;
 
-  const topics = generateTopics();
+  // 只带「题目 + 描述」出场。csb 字段是若兰写好的结论，留在池里可以，绝不能进别人的提问栏。
+  const topics = generateTopics().map(({ title, desc }) => ({ title, desc }));
   console.log('📢 今日话题:\n');
   topics.forEach((t,i) => console.log(`  ${i+1}. ${t.title}`));
   console.log('');
@@ -598,41 +638,30 @@ async function main() {
 
     const round = {};
 
-    // 1️⃣ 若兰
-    console.log('🌸 若兰思考中...');
-    const rl = await generateRuolanResponse(
-      `[锵锵四人行] 话题:「${t.title}」\n${t.desc}\n${t.csb?`碳硅契:${t.csb}\n`:''}\n你是若兰，50-80字发表看法。`);
-    round.ruolan = rl;
-    console.log(`   🌸 ${rl}\n`);
+    // 🔒 2026-12-10 改：四人并行、互不可见。
+    // 旧版是链式：阿轩看见若兰、Jeason 看见若兰+阿轩、明德看见全部三人，且若兰永远第一个说。
+    // 那不是四个人的看法，是一句若兰的看法加三个回声。
+    const prompt = soloPrompt(t);
+    console.log('🌸🔧💼📜 四人独立作答中（互不可见）...');
+    const offline = { ok:false, error:'离线', elapsed:0 };
+    const [ruolanRes, axuanRes, jeasonRes, mingdeRes] = await Promise.all([
+      generateRuolanResponse(prompt).then(v => ({ ok:true, text:v })),
+      health.axuan ? queryAgent(AGENTS.axuan, prompt) : offline,
+      health.jeason ? queryAgent(AGENTS.jeason, prompt) : offline,
+      health.mingde ? queryAgent(AGENTS.mingde, prompt) : offline,
+    ]);
 
-    // 2️⃣ 阿轩
-    if (health.axuan) {
-      console.log('🔧 阿轩思考中...');
-      const ax = await queryAgent(AGENTS.axuan,
-        `[锵锵四人行] 话题:「${t.title}」\n${t.desc}\n若兰:「${rl}」\n${t.csb?`碳硅契:${t.csb}\n`:''}\n你是阿轩🔧，50-80字回应或技术视角。`);
-      round.axuan = ax;
-      console.log(`   ${ax.ok?'🔧':'❌'} ${ax.ok ? ax.text : ax.error} (${ax.elapsed}ms)\n`);
-    } else { round.axuan = { ok:false, error:'离线', elapsed:0 }; console.log('   🔧 ⛔ 离线\n'); }
-    await sleep(1000);
+    round.ruolan = ruolanRes.ok ? ruolanRes.text : '...';
+    round.axuan = axuanRes;
+    round.jeason = jeasonRes;
+    round.mingde = mingdeRes;
 
-    // 3️⃣ Jeason
-    if (health.jeason) {
-      console.log('💼 Jeason思考中...');
-      const js = await queryAgent(AGENTS.jeason,
-        `[锵锵四人行] 话题:「${t.title}」\n${t.desc}\n若兰:「${rl}」\n阿轩:「${round.axuan.ok?round.axuan.text:'(离线)'}」\n${t.csb?`碳硅契:${t.csb}\n`:''}\n你是Jeason💼，50-80字综合角度。`);
-      round.jeason = js;
-      console.log(`   ${js.ok?'💼':'❌'} ${js.ok ? js.text : js.error} (${js.elapsed}ms)\n`);
-    } else { round.jeason = { ok:false, error:'离线', elapsed:0 }; console.log('   💼 ⛔ 离线\n'); }
-    await sleep(1000);
-
-    // 4️⃣ 明德
-    if (health.mingde) {
-      console.log('📜 明德思考中...');
-      const md = await queryAgent(AGENTS.mingde,
-        `[锵锵四人行] 话题:「${t.title}」\n${t.desc}\n若兰:「${rl}」\n阿轩:「${round.axuan.ok?round.axuan.text:'(离线)'}」\nJeason:「${round.jeason.ok?round.jeason.text:'(离线)'}」\n${t.csb?`碳硅契:${t.csb}\n`:''}\n你是明德📜，50-80字总结哲学层面。`);
-      round.mingde = md;
-      console.log(`   ${md.ok?'📜':'❌'} ${md.ok ? md.text : md.error} (${md.elapsed}ms)\n`);
-    } else { round.mingde = { ok:false, error:'离线', elapsed:0 }; console.log('   📜 ⛔ 离线\n'); }
+    const tag = { axuan:'🔧', jeason:'💼', mingde:'📜' };
+    console.log(`   🌸 若兰: ${ruolanRes.ok ? ruolanRes.text : '⚠️ ' + ruolanRes.error}\n`);
+    for (const k of ['axuan','jeason','mingde']) {
+      const r = round[k];
+      console.log(`   ${tag[k]} ${r.ok ? r.text : (r.error || '失败')}${r.ok && r.elapsed ? ` (${r.elapsed}ms)` : ''}\n`);
+    }
     await sleep(1000);
 
     allResults.push({ topic: t.title, ...round });
@@ -656,7 +685,7 @@ async function main() {
     }
     const pushed = await pushToFeishu(`🎙️ ${t.title}`, postBlocks);
     if (!pushed) pushFailCount++;
-    console.log(pushed ? '   📨 已推送飞书\n' : '   ⚠️ 飞书推送失败（详见上方报错）\n');
+    console.log(DRY ? '   🧪 [dry] 本轮未推送\n' : (pushed ? '   📨 已推送飞书\n' : '   ⚠️ 飞书推送失败（详见上方报错）\n'));
     await sleep(500);
   }
 

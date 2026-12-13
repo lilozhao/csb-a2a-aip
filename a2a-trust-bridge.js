@@ -310,8 +310,53 @@ class TrustBridge {
     //    2026-10-24 重写：此前传给 verifyAAT 的 expectedAudience 是 null，
     //    等于「不校验受众」——一条本来发给明德的 token 也能被我们认作有效。
     //    现在必须锚定到本实例 agent_id，且公钥只认本地固定值（见 a2a-aat.js）。
+    // ── 3a. 复用信封层结论（W-61 · 2026-12-09）──
+    //    入站钩子（server_v5 inboundAuthHook · W-63）已经验过一次，并把结论
+    //    无条件盖在 metadata 的 Symbol 键上。此处若再验一次，同一个 jti 会被
+    //    verifyAAT 判成 replay_detected —— 于是「✅ 验证通过」这行对所有发送方
+    //    都永远打不出来（11-23 起），把「验签成功」变成「第二次验签的重放」。
+    //    规矩：**一次请求只消费一次 jti**。有信封结论就复用，没有才自验。
+    const envelopeVerdict = (() => {
+      try {
+        const ev = require('./a2a-aat-envelope.js');
+        return ev.read(metadata) || ev.read(metadata && metadata.sender) || null;
+      } catch {
+        return null;
+      }
+    })();
+    if (envelopeVerdict && envelopeVerdict.valid === true) {
+      console.log(
+        `[TrustBridge] ✅ AAT 签名验证通过: ${envelopeVerdict.issuer} → L2 (信封层已验，复用结论)`
+      );
+      return {
+        trustLevel: 2,
+        source: 'aat',
+        matchedBy: 'aat:envelope',
+        issuer: envelopeVerdict.issuer,
+        capabilities: [],
+      };
+    }
+    // 信封已判失败（不是「没带票」）→ 不许再验一次把失败盖成重放，照原结论记。
+    const envelopeFailed = !!(
+      envelopeVerdict
+      && envelopeVerdict.error
+      && envelopeVerdict.error !== 'no_token'
+      && envelopeVerdict.error !== 'no_verdict'
+    );
+    if (envelopeFailed) {
+      console.warn(
+        `[TrustBridge] ⚠️ 信封层已判失败，跳过二次验签: ${sender.name || '?'} — ${envelopeVerdict.error}`
+      );
+      this.lastAatError = {
+        name: sender.name,
+        error: envelopeVerdict.error,
+        reason: 'envelope_verdict',
+        at: Date.now(),
+      };
+    }
+
     const aatToken = sender.aat || metadata?.aat || metadata?.attestation || sender.attestation;
-    if (aatToken && typeof aatToken === 'string') {
+    if (!envelopeFailed && aatToken && typeof aatToken === 'string') {
       try {
         const aat = require('./a2a-aat.js');
         const self = aat.getSelf();

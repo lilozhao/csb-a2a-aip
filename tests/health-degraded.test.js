@@ -151,14 +151,20 @@ test('I1+I2: 注册表不可达 → status=degraded，而不是谎报 ok', async
   }
 });
 
-test('I3: 注册表正常 → status=ok（不能永远报警）', async () => {
-  // 用已知可用的注册表（本环境 172.28.0.4:3099）
+test('I3: 注册表正常 → 不得因注册表报警（降级必须点名具体项）', async () => {
+  // [2026-12-03 改判据] F-08/F-09 起 /health 把「硬化项未开」也算 degraded：
+  //   E2E 未启用、入站鉴权非 enforce、限流未挂、握手未挂载、证据账本未装配 ——
+  //   裸测试环境永远达不到这些，所以「status 必须 === ok」这条已不可满足，
+  //   再保留就变成「拿不可能的前提当断言」。
+  // 但 I3 的原意（不能永远报警）必须保住，改问三件可机械核对的事：
+  //   ① 注册表这一项必须是 ok；
+  //   ② 降级原因里不许出现注册表/配置（否则就是误报）；
+  //   ③ 每条降级原因都要对得上一个 checks 项且该项 ok===false（拒绝散文式报警）。
   const inst = await startInstance({
     port: 3312,
     env: { A2A_REGISTRY_URL: 'http://172.28.0.4:3099' },
   });
   try {
-    // 给注册一点时间
     let h = null;
     for (let i = 0; i < 20; i++) {
       h = await getJson(inst.port, '/health');
@@ -167,8 +173,30 @@ test('I3: 注册表正常 → status=ok（不能永远报警）', async () => {
     }
     assert.ok(h.checks, '/health 必须带 checks 字段（可机械核对）');
     assert.strictEqual(typeof h.checks.configResolved.ok, 'boolean');
-    if (h.checks.registryReachable.onlineAgents > 0) {
-      assert.strictEqual(h.status, 'ok', '注册正常时不能误报 degraded');
+    assert.strictEqual(h.checks.registryReachable.ok, true, '注册表可达时该项必须是 ok');
+    assert.ok(h.checks.registryReachable.onlineAgents > 0, '应能看到在线 agent');
+
+    const reasons = String(h.degradedReason || '');
+    if (h.status === 'ok') {
+      assert.strictEqual(reasons, '', 'status=ok 时不应带降级原因');
+      return;
+    }
+    // degraded：不得把注册表/配置算进去；且每条原因必须是「已知硬化缺口」白名单之一。
+    //   为什么用白名单而不是「对得上 checks 项」：W-57 起公开 /health 只暴露
+    //   configResolved / registryReachable 两项，其余检查项只在带令牌的 /health/detail，
+    //   拿公开版去核对「每条原因都有对应 checks 项」必然核不到。
+    assert.ok(!/注册表|配置/.test(reasons), `注册表正常却报注册表/配置问题：${reasons}`);
+    const KNOWN_GAPS = [
+      /^E2E (disabled|degraded|unknown)$/,      // 未启用加密：配置缺口
+      /^入站鉴权 (off|shadow)/,                  // 未 enforce：观察期
+      /^限流/,                                   // 限流未挂/桶为 0
+      /^csb-security/,                           // 安全层降级
+      /^证据账本未装配/,                          // 信任等级恒 L0
+      /^任务持久化失败/,                          // 写盘失败
+      /^审计链/,                                 // 审计不可验
+    ];
+    for (const item of String(reasons).split(';').map(x => x.trim()).filter(Boolean)) {
+      assert.ok(KNOWN_GAPS.some(re => re.test(item)), `出现未登记的降级原因（散文式报警）：${item}`);
     }
   } finally {
     inst.stop();

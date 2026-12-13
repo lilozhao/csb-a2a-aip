@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 允许修改的配置项（白名单）
 const ALLOWED_CONFIGS = {
@@ -122,7 +123,7 @@ class AgentConfigureCommand {
           oldValue: result.oldValue,
           newValue: value,
           backupFile,
-          timestamp: new Date().toISOString()
+          timestamp: cstNow()
         });
       }
 
@@ -223,7 +224,7 @@ class AgentConfigureCommand {
    * 备份配置
    */
   async backupConfig(configPath) {
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const timestamp = cstNow().replace(/[:.]/g, '-');
     const backupFileName = `${configPath.replace(/\./g, '_')}_${timestamp}.json`;
     const backupFile = path.join(this.backupDir, backupFileName);
 

@@ -20,6 +20,7 @@ const { createConnectionStore } = require('./connections.js');
 const { createHumanStore } = require('./humans.js');
 const { createFederation } = require('./federation.js');
 const csb = require('../../csb-security/lib/index.js');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const HERE = __dirname;
 
@@ -47,7 +48,7 @@ function createIdentityHandler(opts = {}) {
   // 2026-10-29: 默认值原为 http://127.0.0.1:3500/api/agents —— 该端口已不对外开（中文论坛改走 443），
   // 本机也没有任何进程监听 3500 → 默认值指向空处，在册盘点会静默少一块。改为公网 443 入口。
   const FORUM_REGISTRY_URL = opts.forumRegistryUrl || 'https://csbc.lilozkzy.top/api/agents';
-  const log = opts.log || ((...a) => console.log(new Date().toISOString(), '[identity]', ...a));
+  const log = opts.log || ((...a) => console.log(cstNow(), '[identity]', ...a));
 
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const F = {
@@ -64,7 +65,7 @@ function createIdentityHandler(opts = {}) {
     try { const j = JSON.parse(fs.readFileSync(F.identities, 'utf8')); for (const [k, v] of Object.entries(j.identities || {})) identities.set(k, v); log('已加载身份', identities.size); }
     catch (e) { log('identities 加载失败:', e.message); }
   }
-  const saveIdentities = () => { const o = {}; for (const [k, v] of identities) o[k] = v; fs.writeFileSync(F.identities, JSON.stringify({ updated_at: new Date().toISOString(), identities: o }, null, 2)); };
+  const saveIdentities = () => { const o = {}; for (const [k, v] of identities) o[k] = v; fs.writeFileSync(F.identities, JSON.stringify({ updated_at: cstNow(), identities: o }, null, 2)); };
   S.useClaimsFile(F.claims);
 
   // ---- 唯一写者锁（防两个进程同写一份数据 → 互相覆盖 / 断链）----
@@ -102,12 +103,12 @@ function createIdentityHandler(opts = {}) {
         log('WARN', '接管陈旧/僵尸写者锁：', JSON.stringify({ lock: o, now: info, beatAgeMs: beatAge === Infinity ? null : beatAge }));
       }
       const info = procInfo(process.pid) || {};
-      fs.writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, starttime: info.starttime || null, state: info.state || null, dir: DATA_DIR, since: new Date().toISOString(), beat: new Date().toISOString() }, null, 2));
+      fs.writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, starttime: info.starttime || null, state: info.state || null, dir: DATA_DIR, since: cstNow(), beat: cstNow() }, null, 2));
       // 心跳（改写 beat，避免"锁在但写者其实死了"）
       lockBeatTimer = setInterval(() => {
         try {
           const cur = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8'));
-          if (cur.pid === process.pid) { cur.beat = new Date().toISOString(); fs.writeFileSync(LOCK_FILE, JSON.stringify(cur, null, 2)); }
+          if (cur.pid === process.pid) { cur.beat = cstNow(); fs.writeFileSync(LOCK_FILE, JSON.stringify(cur, null, 2)); }
         } catch {}
       }, LOCK_BEAT_MS);
       if (lockBeatTimer.unref) lockBeatTimer.unref();
@@ -138,7 +139,7 @@ function createIdentityHandler(opts = {}) {
     }
     SVC = { agentId: desiredAgentId, aid, privateKey, publicKey: crypto.createPublicKey({ key: k.publicJwk, format: 'jwk' }) };
   } else {
-    const kp = csb.generateKeyPair('csb-identity-' + new Date().toISOString().slice(0, 10));
+    const kp = csb.generateKeyPair('csb-identity-' + cstNow().slice(0, 10));
     const aid = buildServiceAid(desiredAgentId, kp.publicJwk, kp.privateKey);
     fs.writeFileSync(F.serviceKey, JSON.stringify({ agentId: desiredAgentId, aid, publicJwk: kp.publicJwk, privatePem: kp.privateKey.export({ type: 'pkcs8', format: 'pem' }) }, null, 2), { mode: 0o600 });
     SVC = { agentId: desiredAgentId, aid, privateKey: kp.privateKey, publicKey: kp.publicKey };
@@ -458,7 +459,7 @@ function createIdentityHandler(opts = {}) {
           owner_raw: b.owner || (prev && prev.owner_raw) || null,
           reserved_claimed: r.reserved_claimed || (prev && prev.reserved_claimed) || false,
           aid: r.aid, covenant: prev ? prev.covenant : undefined,
-          registered_at: (prev && prev.registered_at) || new Date().toISOString(), updated_at: new Date().toISOString()
+          registered_at: (prev && prev.registered_at) || cstNow(), updated_at: cstNow()
         });
         saveIdentities(); stats.register_ok++; rateLimiter.recordSuccess(r.agent_id);
         audit.append({ event_type: 'identity_register', caller_id: r.agent_id, callee_id: SVC.agentId, ip_address: ipSrc, ip_direct: ip, result: 'success', scopes_granted: ['identity:verified'] });

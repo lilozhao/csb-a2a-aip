@@ -14,6 +14,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 配置
 const CONFIG = {
@@ -196,7 +197,7 @@ async function checkAllAgents() {
   }
   
   return {
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     online,
     offline,
     criticalOffline,

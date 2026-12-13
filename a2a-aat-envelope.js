@@ -72,6 +72,43 @@ function stamp(metadata, verdict) {
   return metadata;
 }
 
+/**
+ * 把结论盖到**一次请求的所有可能落点**上。
+ *
+ * [2026-12-03 · W-63 补洞] 原实现只盖 `req.body.sender`（REST 形态），
+ *   而 JSON-RPC 的 sender 在 `params.sender`，且 `_sendMessage()` 用
+ *   `{...(params.sender ? {sender: params.sender} : {})}` 现拼 taskMetadata —— 
+ *   于是 Symbol 键根本没跟着走，11-23 上线到 12-02 的 94 条 JSON-RPC 入站
+ *   全部落成 `error:'no_verdict'`。**代码在、测试绿、字段却是空的**：
+ *   这正是「存在性 ≠ 跑在服务路径上」那一类错。
+ *
+ * 盖的顺序不重要（同一 verdict 对象引用），重要的是覆盖 extractSender 的取源顺序：
+ *   body.sender → body.params.sender → body.from → body.params.from
+ * 以及会参与 taskMetadata 展开的 metadata 容器。
+ *
+ * @param {object} body   Express req.body
+ * @param {object} verdict makeVerdict() 的结果
+ * @returns {number} 实际盖章的对象个数（0 = 无处可盖，调用方应显式处理，不许静默）
+ */
+function stampRequest(body, verdict) {
+  if (!body || typeof body !== 'object' || !verdict) return 0;
+  const b = body;
+  const senderCandidates = [b.sender, b.params && b.params.sender, b.from, b.params && b.params.from]
+    .filter((s) => s && typeof s === 'object');
+  const mdCandidates = [
+    b.params && b.params.metadata,
+    b.params && b.params.message && b.params.message.metadata,
+    b.params && b.params.configuration && b.params.configuration.metadata,
+    b.metadata,
+    b.message && b.message.metadata,
+    b.configuration && b.configuration.metadata,
+  ].filter((md) => md && typeof md === 'object');
+  let n = 0;
+  for (const s of senderCandidates) { stamp(s, verdict); n++; }
+  for (const md of mdCandidates) { stamp(md, verdict); n++; }
+  return n;
+}
+
 /** 从 metadata 取结论（没有就是 null） */
 function read(metadata) {
   if (!metadata || typeof metadata !== 'object') return null;
@@ -81,6 +118,8 @@ function read(metadata) {
 /**
  * 信封里那一行的形状 —— **永远返回一个对象**。
  * 缺席不等于正常：没有票就明写 no_token。
+ * 注意：`no_verdict` 是**接线失败**（结论没传到信封），不是「对方没票」——
+ *   两者必须长得不一样，否则「验签没跑通」会被误读成「邻居不带票」。
  */
 function summarize(metadata) {
   // 结论可能盖在 metadata 上，也可能盖在 metadata.sender 上（REST 入口现拼 restMeta 的情况）
@@ -96,4 +135,4 @@ function summarize(metadata) {
   };
 }
 
-module.exports = { AAT_VERDICT, keyFingerprint, tokenFingerprint, makeVerdict, stamp, read, summarize };
+module.exports = { AAT_VERDICT, keyFingerprint, tokenFingerprint, makeVerdict, stamp, stampRequest, read, summarize };

@@ -63,6 +63,7 @@ try { knownAgents = JSON.parse(fs.readFileSync(path.join(__dirname, 'known-agent
 // [明澈 P2「身份不许有默认值」· 2026-10-02] 身份名与文件统一走 a2a-identity（A2A_AGENT_NAME 优先，
 //   CDP_NAME 兼容回退，缺失/不一致均拒绝启动）。identity 文件的其余字段照旧使用。
 const { resolveIdentity } = require('./a2a-identity');
+const heartbeatSig = require('./a2a-heartbeat-sig');
 let resolved;
 try {
   resolved = resolveIdentity();
@@ -140,6 +141,15 @@ async function registerToRegistry() {
       throw new Error('[registerToRegistry] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
     const extras = aipIntegration ? (aipIntegration.getAdapter()?.getRegistrationExtras() || {}) : {};
+    // 注册即登记公钥（心跳验签用）。拿不到私钥就传 undefined，
+    // 由注册表保留原值/置 null —— 不编造公钥。
+    let publicKey;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (self.ok) publicKey = heartbeatSig.publicJwkFromPrivate(self.privateKey);
+    } catch (e) {
+      console.warn('[A2A] ⚠️ 注册时取公钥失败（心跳验签将不可用）:', e.message);
+    }
     const body = JSON.stringify({
       name: identity.name,
       host: publicHost,
@@ -151,6 +161,7 @@ async function registerToRegistry() {
       skills: identity.skills || [],
       capabilities: identity.capabilities || { chat: true, vision: true, voice: true, selfie: true },
       memory_topics: identity.memory_topics || [],
+      ...(publicKey ? { publicKey } : {}),
       ...extras,
     });
     const url = new URL(REGISTRY_URL);
@@ -189,7 +200,26 @@ async function sendHeartbeat() {
     if (!publicHost) {
       throw new Error('[sendHeartbeat] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
-    const body = JSON.stringify({ name: identity.name, host: publicHost, port: parseInt(port) });
+    const portNum = parseInt(port);
+
+    // 心跳签名（六步 conformance ⑤）：让注册表能证明「是他本人报的到」。
+    // 拿不到私钥时**不降级成裸心跳**——降级等于把自己锁死在不及格状态，
+    // 而且会在灰度 enforce 后被踢下线却看不出原因。宁可发不出去并报错。
+    let sigFields;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (!self.ok) throw new Error(self.reason);
+      // CST-01：一律 +08:00，不用 toISOString（那会日切到 UTC）
+      const ts = require('./lib/a2a-cst').cstIso();
+      const payload = { name: identity.name, ts, host: publicHost, port: portNum };
+      const s = heartbeatSig.signHeartbeat(payload, self.privateKey);
+      sigFields = { ts, ...s };
+    } catch (e) {
+      console.error('[A2A] ⛔ 心跳签名失败，本次不发送（不降级为无签名）:', e.message);
+      return;
+    }
+
+    const body = JSON.stringify({ name: identity.name, host: publicHost, port: portNum, ...sigFields });
     const url = new URL(REGISTRY_URL);
     return new Promise((resolve, reject) => {
       const req = (url.protocol === 'https:' ? https : http).request(url.origin + '/heartbeat', {
@@ -199,7 +229,25 @@ async function sendHeartbeat() {
         let data = '';
         res.setEncoding('utf8');   // [10-25] 逐 chunk 解码会把跨界多字节字符切成 U+FFFD
         res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve(data));
+        res.on('end', () => {
+          // 自愈：注册表说「没登记我的公钥」时补注册。
+          //
+          // 为什么必须在这里补，而不是等 verifyRegistration()：
+          //   后者只检查「名字在不在名录」。下面这条时序会让它永远看不出问题 ——
+          //     ① Agent 先升级并注册到**旧**注册表 → publicKey 被丢弃（旧代码不认这个字段）
+          //     ② 注册表随后升级 → 名录里仍然有这个名字 → verifyRegistration() 返回 true
+          //     ③ 于是永远不会补注册 → 公钥永远缺失 → 切 enforce 时整批 401 掉线
+          //   这是「沉默失败」的典型形状：每一步看起来都正常。
+          try {
+            const j = JSON.parse(data);
+            if (j && j.sigCode === 'bad_public_key' && shouldRetryRegister()) {
+              console.warn('[A2A] 🔑 注册表未登记本机公钥 → 补注册（携带 publicKey）');
+              registerToRegistry().catch((e) =>
+                console.error(`[A2A] ⚠️ 补注册失败: ${e.message || e}`));
+            }
+          } catch { /* 非 JSON 或旧注册表：忽略 */ }
+          resolve(data);
+        });
       });
       req.on('error', (e) => {
         console.error(`[A2A] ⚠️ 心跳失败 (${REGISTRY_URL}):`, e.message);
@@ -895,15 +943,6 @@ const inboundAuthHook = (req, res, next) => {
     const aatEnvelope = require('./a2a-aat-envelope.js');
     let aatVerified = false, aatVerifiable = null, aatError = null;
     {
-      const mdCandidates = [
-        req.body?.params?.metadata,
-        req.body?.params?.message?.metadata,
-        req.body?.params?.configuration?.metadata,
-        req.body?.metadata,
-        // REST 入口（/message:send、/message:stream）是 **平铺 body**，没有 params 包一层
-        req.body?.message?.metadata,
-        req.body?.configuration?.metadata,
-      ].filter((md) => md && typeof md === 'object');
       let verdict;
       if (!sender.aat) {
         verdict = aatEnvelope.makeVerdict({ valid: false, error: 'no_token' });
@@ -937,11 +976,21 @@ const inboundAuthHook = (req, res, next) => {
         }
       }
       req.aatVerdict = verdict;
-      for (const md of mdCandidates) aatEnvelope.stamp(md, verdict);
-      // REST 入口会现拼 restMeta={sender:req.body.sender}（新对象，不继承 body 的 metadata），
-      // 故结论必须同时盖在 sender 对象上 —— 否则 REST 路径的信封里永远没有 aat。
-      if (req.body?.sender && typeof req.body.sender === 'object') {
-        aatEnvelope.stamp(req.body.sender, verdict);
+      // [2026-12-03 · W-63 补洞] 原实现逐个盖 mdCandidates + req.body.sender，
+      //   漏了 `params.sender` —— 而 JSON-RPC 的 sender 恰恰在那儿。
+      //   _sendMessage() 现拼 taskMetadata 时只展开 params.sender，
+      //   于是 Symbol 键没跟着走，11-23~12-02 的 94 条入站全落 no_verdict。
+      //   改用 stampRequest 一次性覆盖 extractSender 的所有取源顺序。
+      //   返回值 0 = 无处可盖，必须显式警告 —— 静默失败正是这次的根因。
+      const stampedCount = aatEnvelope.stampRequest(req.body, verdict);
+      req.aatStampedCount = stampedCount;
+      if (stampedCount === 0) {
+        console.warn(`[W-63] ⚠️ 验签结论无处可盖（path=${req.path}）→ 信封将记 no_verdict`);
+      }
+      // 兜底：_sendMessage() 只在 params.sender 存在时才把它放进 taskMetadata；
+      //   若对方把 sender 放在 body 顶层（JSON-RPC 也允许），直接挂到 params.sender 上。
+      if (req.body?.params && !req.body.params.sender && req.body?.sender && typeof req.body.sender === 'object') {
+        req.body.params.sender = req.body.sender;
       }
     }
     if (inboundAuthMode === inboundAuth.MODE.OFF) return next();
@@ -963,10 +1012,17 @@ const inboundAuthHook = (req, res, next) => {
         if (md && typeof md === 'object') md[AAT_VERIFIED] = true;
       }
     }
-    // 名单为空（注册表没读到）时，enforce 一律降为 shadow：
-    //   宁可少拦，不可把「我们看不见名单」变成「把所有人关在门外」。
-    const effMode = (inboundAuthMode === inboundAuth.MODE.ENFORCE && inboundKnown.size === 0)
-      ? inboundAuth.MODE.SHADOW : inboundAuthMode;
+    // [F-04 / 2026-12-02] 名单为空时**不再**从 enforce 降级为 shadow（评审 P1）。
+    //   旧注释写「宁可少拦」——但那等于：只要注册表读不到，严格模式自动退回放行。
+    //   从「我们看不见名单」推出「那就放行」是 fail-open；正确方向是 fail-closed：
+    //   既然开了 enforce 却拿不到名单，就不能假装自己在enforce。
+    //   处理：仍按 enforce 判定（A/B 拦），并在响应头与 /health 标 degraded，
+    //   让"名单读不到"这件事**可见**，而不是悄悄变成放行。
+    const listUnavailable = inboundAuthMode === inboundAuth.MODE.ENFORCE && inboundKnown.size === 0;
+    const effMode = inboundAuthMode;
+    if (listUnavailable) {
+      res.setHeader('X-Inbound-Auth', 'enforce-no-list');
+    }
     const d = inboundAuth.decide(c, effMode);
     if (d.record) {
       // [2026-11-08 若兰] vantage：经 frp 隧道的调用来源在 A2A 层看来是本机，
@@ -1111,6 +1167,9 @@ const { buildPublicHealth } = require('./a2a-health-public');
 //   缘起：舟楫部署后 data/trust/trust-evidence.jsonl 未落盘 —— 免确认"可审计"只成立一半。
 //   外部只读侧要能核"账本在不在 + 最后一条什么时候"。
 const trustEvidenceModule = require('./a2a-trust-evidence');
+// [A-28 / 2026-12-02] 证据账本是否装配 —— /health 要能报，而不是只有一行 console.warn。
+//   这里按「模块可用 + 装配处已注入 recordEvidence」判定；装配失败会在下方 try 里置 false。
+let _evidenceWired = Boolean(trustEvidenceModule && typeof trustEvidenceModule.delegateCompleted === 'function');
 function trustHealthSection() {
   try { return trustEvidenceModule.ledgerHealth(); }
   catch (e) { return { error: e.message, probeEndpoint: '/health/trust-probe' }; }
@@ -1182,10 +1241,77 @@ app.get('/health', (req, res) => {
     },
   };
 
+  // ══════════════════════════════════════════════════════════════════
+  // [F-08 / F-09 / A-28 · 2026-12-02] /health 判据补全（评审 P1）
+  //
+  //   原 degradedReason 只收三项（配置/注册表/审计链）。后果：一个
+  //   「有密钥但出站明文 + 入站不鉴权 + 限流没挂」的实例照样报 status:"ok"。
+  //   这正是本仓自己反复批评的假绿，只是从「硬编码 ok」挪到了「判据不全」。
+  //   现在把三项补进来，并且每项都给出可机械核对的字段（不是散文）。
+  // ══════════════════════════════════════════════════════════════════
+  const e2eCheck = (() => {
+    try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
+  })();
+  checks.e2e = {
+    ok: e2eCheck.state === 'enabled',
+    state: e2eCheck.state || 'unknown',
+    hint: e2eCheck.state === 'enabled' ? null
+      : (e2eCheck.state === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
+  };
+  checks.inboundAuth = {
+    ok: inboundAuthMode === inboundAuth.MODE.ENFORCE,
+    mode: inboundAuthMode,
+    hint: inboundAuthMode === inboundAuth.MODE.ENFORCE ? null
+      : '入站不校验调用者身份（A2A_INBOUND_AUTH_MODE=shadow/off）',
+  };
+  checks.rateLimiter = (() => {
+    try {
+      const st = rateLimiter.getStats();
+      const buckets = st.buckets != null ? st.buckets : st.totalBuckets;
+      return { ok: buckets !== 0 && st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
+    } catch (e) { return { ok: false, hint: `限流未挂载：${e.message}` }; }
+  })();
+  // [F-09] csb-security 缺失是静默降级：握手端点不挂载、异常检测返回 null，
+  //   但此前 /health 里没有任何字段。现在给 source / mounted 两项。
+  checks.security = (() => {
+    try {
+      const { getSecurityStatus } = require('./security-adapter');
+      const st = typeof getSecurityStatus === 'function' ? getSecurityStatus() : null;
+      if (!st) return { ok: null, note: 'security-adapter 未提供状态' };
+      return { ok: st.handshakeMounted === true, source: st.source, handshakeMounted: st.handshakeMounted, anomalyEnabled: st.anomalyEnabled };
+    } catch (e) { return { ok: false, source: 'unavailable', handshakeMounted: false, hint: `csb-security 不可用：${e.message}` }; }
+  })();
+  // [A-28] 证据账本未装配 → 信任等级会恒停 L0，但此前只有一行 console.warn。
+  checks.trustEvidence = {
+    ok: _evidenceWired === true,
+    wired: _evidenceWired === true,
+    hint: _evidenceWired === true ? null : '证据账本未装配：信任等级不会增长（recordEvidence 未注入）',
+  };
+
   let status = 'ok';
   let degradedReason = [];
   if (!checks.configResolved.ok) { status = 'degraded'; degradedReason.push('registry 配置未解析'); }
   if (!checks.registryReachable.ok) { status = 'degraded'; degradedReason.push(`注册表不可达（onlineAgents=0, DHT=${dhtLevel}）`); }
+  // F-08：三项判据落地。`inboundAuth` 在 enforce 之外一律计入 degraded ——
+  //   这与「默认 shadow」并存是故意的：默认值不等于健康值，观察期就该显示 degraded。
+  if (!checks.e2e.ok) { status = 'degraded'; degradedReason.push(`E2E ${checks.e2e.state}`); }
+  if (!checks.inboundAuth.ok) { status = 'degraded'; degradedReason.push(`入站鉴权 ${checks.inboundAuth.mode}（未 enforce）`); }
+  if (!checks.rateLimiter.ok) { status = 'degraded'; degradedReason.push(`限流${checks.rateLimiter.hint || '不可用'}`); }
+  if (checks.security && checks.security.ok === false) {
+    status = 'degraded';
+    degradedReason.push(`csb-security ${checks.security.source || 'unavailable'}（握手未挂载）`);
+  }
+  if (!checks.trustEvidence.ok) { status = 'degraded'; degradedReason.push('证据账本未装配（信任等级恒 L0）'); }
+  // [F-07] 任务持久化写失败 → 状态只在内存，重启即丢。此前是空 catch，无人知晓。
+  const taskStats = taskStore.getStats();
+  checks.taskPersistence = {
+    ok: !(taskStats.persistence && taskStats.persistence.saveFailures > 0),
+    saveFailures: taskStats.persistence ? taskStats.persistence.saveFailures : null,
+    path: taskStats.persistence ? taskStats.persistence.path : null,
+    hint: taskStats.persistence && taskStats.persistence.saveFailures > 0
+      ? `写盘失败 ${taskStats.persistence.saveFailures} 次：${taskStats.persistence.lastSaveError}` : null,
+  };
+  if (!checks.taskPersistence.ok) { status = 'degraded'; degradedReason.push(`任务持久化失败（${checks.taskPersistence.saveFailures} 次）`); }
   // [2026-11-02 P0-0] 审计不可验 → 也算 degraded：对外承诺「可审计」的凭据没了
   const auditStatus = auditHealthSection();
   if (!auditStatus.chainValid) { status = 'degraded'; degradedReason.push(`审计链${auditStatus.reason || '不可验'}`); }

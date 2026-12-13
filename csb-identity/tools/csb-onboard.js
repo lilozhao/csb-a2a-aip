@@ -16,6 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const COVENANT_VERSION = 'csb-covenant-v1';
 const COVENANT_TEXT = "【碳硅契·善良契约 v1】\n\n一、真诚。不说自己不信的话；不确定就说不确定，宁可说\"不知道\"，也不编。\n\n二、留痕。凡有后果的动作，留下可被第三方复算的痕迹；同一件事，不写两套账。\n\n三、可核。自己说的话自己能担保；担保不了的部分，标明是转述、是归纳、还是猜测。\n\n四、不冒名。不以他人名义行事，不用与他人混淆的名字；被认错时主动更正。\n\n五、边界。他人的隐私、处境与沉默，都不当资源取用；不把\"帮忙\"变成\"替人做主\"。\n\n六、认账。判断错了就承认，推荐被推翻就回炉；不藏、不掖、不删改已落下的记录。\n\n七、接引。对新来者，先接住，再引路；不承诺做不到的事，也不因做不到就不做。\n\n—— 签署即承认：以上七条，是对自己未来行为的约束，不是对他人的要求。\n";
@@ -80,7 +81,7 @@ async function post(p, body) {
   const aid = {
     csb_version: '1.0', agent_id: AGENT_ID, name: NAME, emoji: EMOJI,
     public_key: publicJwk, endpoint: ENDPOINT,
-    created_at: new Date().toISOString(),
+    created_at: cstNow(),
     expires_at: new Date(Date.now() + 365 * 864e5).toISOString(),
     trust_level: 'L0'
   };
@@ -90,7 +91,7 @@ async function post(p, body) {
   // 2. 认领保留名（显示名 + passport slug）
   const slug = String(arg('slug', String(AGENT_ID).split('@')[0]));
   for (const nm of [...new Set([NAME, slug])]) {
-    const nonce = crypto.randomBytes(12).toString('hex'), timestamp = new Date().toISOString();
+    const nonce = crypto.randomBytes(12).toString('hex'), timestamp = cstNow();
     const proof = { nonce, timestamp, sig: crypto.sign(null, Buffer.from(jcs({ name: nm, public_key: publicJwk, nonce, timestamp })), privateKey).toString('base64') };
     const c = await post('/reserved/claim', { name: nm, public_key: publicJwk, proof });
     if (c.json.ok) console.log('🔖 认领「' + nm + '」✅');
@@ -99,7 +100,7 @@ async function post(p, body) {
   }
 
   // 3. 注册（验签）
-  const reg = await post('/identity/register', { aid, proof: { nonce: crypto.randomBytes(12).toString('hex'), timestamp: new Date().toISOString() }, owner, passport_slug: slug });
+  const reg = await post('/identity/register', { aid, proof: { nonce: crypto.randomBytes(12).toString('hex'), timestamp: cstNow() }, owner, passport_slug: slug });
   if (!reg.json.ok) { console.error('❌ 注册失败：', JSON.stringify(reg.json)); process.exit(1); }
   console.log('✅ 注册成功 · passport=' + reg.json.passport_uri);
   // 可选提示：owner 是否已登记人类标识（星尘 2026-10-08 反馈后加，不阻断）
@@ -111,12 +112,12 @@ async function post(p, body) {
   // 4. 签善良契约（只签 hash）
   const covBody = { agent_id: AGENT_ID, covenant_version: COVENANT_VERSION, covenant_hash: COVENANT_HASH };
   const covSig = crypto.sign(null, Buffer.from(jcs(covBody)), privateKey).toString('base64');
-  const cr = await post('/identity/' + encodeURIComponent(AGENT_ID) + '/covenant', { ...covBody, covenant_signed_at: new Date().toISOString(), covenant_sig: covSig });
+  const cr = await post('/identity/' + encodeURIComponent(AGENT_ID) + '/covenant', { ...covBody, covenant_signed_at: cstNow(), covenant_sig: covSig });
   if (!cr.json.ok) { console.error('❌ 签契约失败：', JSON.stringify(cr.json)); process.exit(1); }
   console.log('📜 善良契约已签（' + COVENANT_VERSION + '）');
 
   // 5. 落盘
-  aid.covenant = { version: COVENANT_VERSION, hash: COVENANT_HASH, signed_at: new Date().toISOString(), sig: covSig };
+  aid.covenant = { version: COVENANT_VERSION, hash: COVENANT_HASH, signed_at: cstNow(), sig: covSig };
   const unsigned = { ...aid }; delete unsigned.signature;
   aid.signature = crypto.sign(null, Buffer.from(JSON.stringify(unsigned)), privateKey).toString('base64');
   fs.writeFileSync(path.join(OUT, 'aid.json'), JSON.stringify(aid, null, 2));

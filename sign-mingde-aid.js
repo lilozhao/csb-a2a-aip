@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { businessDayOf } = require('./lib/a2a-cst');   // CST-01
 /**
  * sign-mingde-aid.js — 明德 AID 文档生成 + 签名
  *
@@ -51,7 +52,7 @@ const aidDoc = {
     crv: 'Ed25519',
     x: pubJwk.x,
     kty: 'OKP',
-    kid: 'mingde-aid-' + now.toISOString().slice(0, 10).replace(/-/g, '')
+    kid: 'mingde-aid-' + businessDayOf(now).replace(/-/g, '')   // CST-01
   },
   endpoint: 'http://csbc.lilozkzy.top:3100/a2a/json-rpc',
   created_at: now.toISOString(),

@@ -1,3 +1,4 @@
+const { businessDayOf } = require('./lib/a2a-cst');   // CST-01
 /**
  * a2a-uac-observability.js —— UAC P3 可观测性底座（2026-09-25）
  *
@@ -166,7 +167,8 @@ function readLedger({ ledgerPath = null } = {}) {
 
 // ────────────────────────────── 查询 ──────────────────────────────
 
-const dayOf = (ts) => new Date(ts).toISOString().slice(0, 10);
+// CST-01：业务日按 CST 切（UTC 切日会让北京时间 00:00–08:00 归到昨天）
+const dayOf = (ts) => businessDayOf(ts);
 const inMs = (ts, [lo, hi]) => (lo === null || ts >= lo) && (hi === null || ts <= hi);
 const parseDayRange = (from, to) => [
   from ? Date.parse(`${from}T00:00:00Z`) : null,

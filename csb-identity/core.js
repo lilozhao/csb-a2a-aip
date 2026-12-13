@@ -28,6 +28,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const csb = require('../../csb-security/lib/index.js');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const STAGE2_ROOT = __dirname; // csb-a2a-aip/identity/ 自身即数据根
 const RESERVED_FILE = path.join(STAGE2_ROOT, 'reserved-names.json');
@@ -91,9 +92,9 @@ function useClaimsFile(file) {
 function persistClaims() {
   if (!claimsFilePath) return;
   const claims = {};
-  for (const [k, x] of reservedClaims) claims[k] = { x, claimed_at: new Date().toISOString() };
+  for (const [k, x] of reservedClaims) claims[k] = { x, claimed_at: cstNow() };
   fs.mkdirSync(path.dirname(claimsFilePath), { recursive: true });
-  fs.writeFileSync(claimsFilePath, JSON.stringify({ updated_at: new Date().toISOString(), claims }, null, 2));
+  fs.writeFileSync(claimsFilePath, JSON.stringify({ updated_at: cstNow(), claims }, null, 2));
 }
 function claimReservedName(rawName, publicJwk) {
   const k = nameKey(rawName);
@@ -109,7 +110,7 @@ function isClaimedBy(key, publicJwk) { return !!publicJwk && reservedClaims.get(
 /** 生成"持有证明"：签名内容 = JCS({name, public_key, nonce, timestamp}) */
 function signClaim(name, publicJwk, privateKey) {
   const nonce = crypto.randomBytes(12).toString('hex');
-  const timestamp = new Date().toISOString();
+  const timestamp = cstNow();
   const msg = jcs({ name, public_key: publicJwk, nonce, timestamp });
   const sig = crypto.sign(null, Buffer.from(msg), privateKey).toString('base64');
   return { name, public_key: publicJwk, proof: { nonce, timestamp, sig } };
@@ -232,7 +233,7 @@ function signCovenant(agentId, privateKey, version = 'csb-covenant-v1') {
   const hash = covenantHash(version);
   const body = { agent_id: agentId, covenant_version: version, covenant_hash: hash };
   const sig = crypto.sign(null, Buffer.from(jcs(body)), privateKey).toString('base64');
-  return { ...body, covenant_signed_at: new Date().toISOString(), covenant_sig: sig };
+  return { ...body, covenant_signed_at: cstNow(), covenant_sig: sig };
 }
 /** 验证契约签名 */
 function verifyCovenant(rec, publicKey) {

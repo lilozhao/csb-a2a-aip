@@ -28,6 +28,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { cstNow } = require('../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const SOURCES_FILE = 'federation-sources.json';
 const INGEST_ACTION = 'federation.ingest';
@@ -50,7 +51,7 @@ function createFederation(deps) {
     return { updated_at: null, sources: {} };
   }
   function saveSources(st) {
-    st.updated_at = new Date().toISOString();
+    st.updated_at = cstNow();
     fs.writeFileSync(FILE, JSON.stringify(st, null, 2));
     return st;
   }
@@ -68,7 +69,7 @@ function createFederation(deps) {
     }
     SOURCES.sources[source] = {
       ...(prev || {}),
-      public_key, pinned_at: new Date().toISOString(), pinned_by: by || null,
+      public_key, pinned_at: cstNow(), pinned_by: by || null,
       enabled: true,
       last_fetch: (prev && prev.last_fetch) || null,
       imported: (prev && prev.imported) || 0,
@@ -181,7 +182,7 @@ function createFederation(deps) {
       return { ok: false, error: 'agent_id_pubkey_conflict', hint: '同 agent_id 已知另一把公钥；换钥请走轮换' };
     }
 
-    const now = new Date().toISOString();
+    const now = cstNow();
     const record = {
       agent_id: aid.agent_id,
       name: aid.name,
@@ -266,7 +267,7 @@ function createFederation(deps) {
     for (const [id, rec] of identities) {
       if (!rec || !rec.federated || rec.federated.source !== source) continue;
       if (seen.has(id)) continue;
-      if (!rec.stale) { rec.stale = true; rec.stale_since = new Date().toISOString(); staleMarked++; }
+      if (!rec.stale) { rec.stale = true; rec.stale_since = cstNow(); staleMarked++; }
       if (revoked.includes(id)) rec.revoked = true;
     }
     // 快照里 reappear 的 → 清掉 revoked 标记（源侧恢复，以源为准）
@@ -275,7 +276,7 @@ function createFederation(deps) {
     // breach 同步：源侧占位，公网只读不写 breach 状态机（避免替别人做治理决定）
     const fed = SOURCES.sources[source];
     fed.breach_effective = breachList.map(b => ({ agent_id: String(b.agent_id || b), reason: b.reason || null, at: b.at || null }));
-    fed.last_fetch = new Date().toISOString();
+    fed.last_fetch = cstNow();
     fed.last_result = { imported: imported.length, rejected: rejected.length, stale_marked: staleMarked, snapshot_generated_at: snapshot.generated_at || null };
     fed.imported = imported.length;
     fed.rejected = rejected.length;
@@ -354,7 +355,7 @@ function createFederation(deps) {
 
   function reachabilityOf(rec) {
     if (!rec) return null;
-    const now = new Date().toISOString();
+    const now = cstNow();
     if (rec.federated) {
       return { reachable: false, reason: 'private_network', endpoint_scope: 'private', source: rec.federated.source, fetched_at: rec.federated.fetched_at, basis: 'computed_from_endpoint', probe: 'not_performed', observed_at: now };
     }

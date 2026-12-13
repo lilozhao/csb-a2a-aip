@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // 上下文存储目录
 const CONTEXT_DIR = process.env.A2A_CONTEXT_DIR || './a2a-contexts';
@@ -44,8 +45,8 @@ class ContextManager {
         // 创建新上下文
         this.contexts.set(threadId, {
           thread_id: threadId,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
+          created_at: cstNow(),
+          updated_at: cstNow(),
           participants: [],
           messages: [],
           summary: null,
@@ -74,13 +75,13 @@ class ContextManager {
       parent_id: parentId,
       role: message.role,
       sender: message.sender,
-      timestamp: new Date().toISOString(),
+      timestamp: cstNow(),
       content: message.parts?.map(p => p.text).join('\n') || '',
       truncated: false
     };
 
     context.messages.push(msgRecord);
-    context.updated_at = new Date().toISOString();
+    context.updated_at = cstNow();
 
     // 更新参与者
     if (message.sender && !context.participants.includes(message.sender)) {
@@ -146,7 +147,7 @@ class ContextManager {
         end: messages[messages.length - 1]?.timestamp
       },
       decisions: decisions.slice(0, 5),
-      generated_at: new Date().toISOString()
+      generated_at: cstNow()
     };
   }
 
@@ -186,7 +187,7 @@ class ContextManager {
     if (context) {
       context.key_decisions.push({
         content: decision,
-        timestamp: new Date().toISOString()
+        timestamp: cstNow()
       });
       context.key_decisions = context.key_decisions.slice(-10); // 保留最近 10 个
       this.saveContext(threadId, context);
@@ -201,7 +202,7 @@ class ContextManager {
     if (context) {
       context.open_questions.push({
         content: question,
-        timestamp: new Date().toISOString(),
+        timestamp: cstNow(),
         resolved: false
       });
       this.saveContext(threadId, context);
@@ -215,7 +216,7 @@ class ContextManager {
     const context = this.contexts.get(threadId);
     if (context && context.open_questions[questionIndex]) {
       context.open_questions[questionIndex].resolved = true;
-      context.open_questions[questionIndex].resolved_at = new Date().toISOString();
+      context.open_questions[questionIndex].resolved_at = cstNow();
       this.saveContext(threadId, context);
     }
   }

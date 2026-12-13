@@ -10,6 +10,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('../../lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const LOG_DIR = process.env.CSB_AIP_LOG_DIR || path.join(__dirname, '..', 'logs');
 const AUDIT_FILE = process.env.CSB_AIP_AUDIT_LOG || path.join(LOG_DIR, 'csb-aip-audit.log');
@@ -27,7 +28,7 @@ if (!fs.existsSync(LOG_DIR)) {
  * @param {object} data — 日志数据
  */
 function audit(level, action, data = {}) {
-  const ts = new Date().toISOString();
+  const ts = cstNow();
   const line = JSON.stringify({ ts, level, action, ...data }) + '\n';
   fs.appendFileSync(AUDIT_FILE, line);
 }
@@ -44,7 +45,7 @@ function logInteraction(interaction) {
 
   interactions.push({
     ...interaction,
-    timestamp: new Date().toISOString()
+    timestamp: cstNow()
   });
 
   // 保留最近 1000 条
@@ -65,7 +66,7 @@ function logConversation(conversation) {
   const filepath = path.join(LOG_DIR, filename);
   fs.writeFileSync(filepath, JSON.stringify({
     ...conversation,
-    timestamp: new Date().toISOString(),
+    timestamp: cstNow(),
     module: 'csb-aip',
     version: '0.5.0'
   }, null, 2));

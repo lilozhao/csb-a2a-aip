@@ -56,7 +56,7 @@ CSB-A2A-AIP 是碳硅契（Carbon-Silicon Bond）协议的 A2A 通信层实现�
 | `CSB_WORKSPACE` | 自动上溯 | workspace 根（定位 `scripts/ledger.js`） |
 
 状态：**implementing**（代码全落地，待开关打开后的端到端实跑）（测试 13/13，`tests/expansion.test.js`）· 详见 [specs/SPEC-A2A-0003](specs/SPEC-A2A-0003/spec.md)
-| 委托管理 | `delegation-manager.js` | 跨 Agent 任务委托 |
+| 委托管理 | `delegation-manager.js` | 跨 Agent 任务委托 · authority 时间 fail-closed + 远程撤销默认关闭，见 [docs/DELEGATION.md](docs/DELEGATION.md) |
 | 自环守卫 | `a2a-self-guard.js` | 自环调用快速拒绝（SELF_MESSAGE_IGNORED，见 [SELF-GUARD.md](SELF-GUARD.md)） |
 | 圆桌论坛 | `roundtable-v4.js` | 多 Agent 每日讨论 |
 

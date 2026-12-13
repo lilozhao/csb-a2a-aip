@@ -15,6 +15,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 const DATA_DIR = process.env.A2A_INBOX_DIR || path.join(__dirname, 'data');
 const INBOX_PATH = process.env.A2A_INBOX_PATH || path.join(DATA_DIR, 'a2a-inbox.jsonl');
@@ -106,7 +107,7 @@ function record({ taskId, msg, metadata } = {}) {
     const { items: existing } = _scan();
     const entry = {
       seq: _nextSeq(existing),
-      ts: new Date().toISOString(),
+      ts: cstNow(),
       taskId: taskId || null,
       messageId: (msg && msg.messageId) || null,
       from: sender,
@@ -202,7 +203,7 @@ function setCursor(pos) {
     const out = {
       stream: 'inbox',
       position: next,
-      acked_at: new Date().toISOString(),
+      acked_at: cstNow(),
       semantics: CURSOR_SEMANTICS,
     };
     _writeAtomic(CURSOR_PATH, JSON.stringify(out) + '\n');

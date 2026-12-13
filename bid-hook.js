@@ -57,6 +57,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { cstNow } = require('./lib/a2a-cst');   // CST-01 (2026-12-02) 落盘时间一律 CST
 
 // ── 状态机（模块级，进程生命周期内累计） ──────────────────────────────────
 const STATES = ['DISABLED', 'UNAVAILABLE', 'DEGRADED', 'OK'];
@@ -260,7 +261,7 @@ function appendLedger(sig, agentName) {
     const fp = ledgerPath();
     fs.mkdirSync(path.dirname(fp), { recursive: true });
     const line = JSON.stringify({
-      ts: new Date().toISOString(),
+      ts: cstNow(),
       self: process.env.A2A_AGENT_NAME || null,
       peer: sig.peer || agentName || null,
       kind: sig.kind,
