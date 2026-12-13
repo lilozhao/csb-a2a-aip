@@ -14,6 +14,156 @@ const { sendWarmReject, CODES } = require('./warm-reject');
 const discovery = require('./registry-discovery');
 const heartbeatSig = require('./a2a-heartbeat-sig');
 
+// ==================== 担保（endorsement）写侧校验 ====================
+/**
+ * 为什么写侧必须校验（2026-12-13 · 若兰）
+ * ------------------------------------------------------------------
+ * 5.4.0 把担保规则（存续 ≥30 天 / 额度 ≤3 / 链深 ≤2 / 成环）全写在**读侧**
+ * registry-discovery.js 的 assessEndorsement/assessChain 里，写得很好；
+ * 但 `POST /register` 收 `endorsedBy` 时**一个字段都不验**：
+ *
+ *   curl -X POST /register -d '{"name":"冒名者","endorsedBy":"随便谁"}'   → 200 success
+ *
+ * 于是「担保链成立」变成了一个**200 的假绿**：注册成功≠担保有效，
+ * 可调用方只看 200、只看回读到的 endorsedBy 有值，就会以为有人背书。
+ * 这正是本仓反复踩的同一类：**判据在读数侧有、在写入侧没有**（P1：拒绝要计分）。
+ *
+ * 另一条同源缺陷：存续锚点用 `registeredAt`，而 `registeredAt` 在
+ * 「归档后复活」时会被重置成当下 → 一个两年老 agent 掉线 30 天再回来，
+ * 存续就归零，担保资格凭空消失。所以增设 `firstSeenAt`（首次出现，永不重置），
+ * 30 天锚定读它；`registeredAt` 保留原语义（本次登记时间）。
+ */
+
+/** 拒收登记：每次拒绝都落一行，不许静默丢弃（P1） */
+function recordReject(kind, detail) {
+  try {
+    const dir = path.join(__dirname, 'logs');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const file = process.env.REGISTRY_REJECT_LOG || path.join(dir, 'registry-reject.jsonl');
+    const line = JSON.stringify({ ts: cstNow(), kind, ...detail }) + '\n';
+    fs.appendFileSync(file, line, 'utf8');
+  } catch (e) {
+    // 记账失败不阻断判据（fail-open 但留痕在 stdout）
+    console.warn('[reject-log] 写入失败:', e.message);
+  }
+}
+
+function rejectEndorser(res, code, reason, next_step, detail) {
+  recordReject('endorsement', { code, ...detail });
+  console.warn(`[endorsement] 拒收 ${code}: ${reason}`);
+  return res.status(409).json({
+    success: false,
+    state: 'denied',
+    code,
+    reason,
+    next_step,
+    detail,
+  });
+}
+
+/**
+ * 担保写入前的机械校验。判据只吃客观字段，不吃「意图」。
+ * @returns {null | {code,reason,next_step,detail}}
+ */
+function checkEndorsement(registry, { name, endorsedBy, now = Date.now() }) {
+  const id = String(endorsedBy);
+  const others = (registry.agents || []).filter(a => a && a.name !== name);
+  const endorser = others.find(a => a.agentId === id || a.name === id);
+
+  if (id === name) {
+    return {
+      code: 'ENDORSER_SELF',
+      reason: `不能自己担保自己（endorsedBy=${id}）。自证不算证据，这是冷启动那条死循环的入口`,
+      next_step: '请找一个「存续 ≥30 天、有已核实证据、担保额度未满」的第三方 agent 给你签',
+      detail: { name, endorsedBy: id },
+    };
+  }
+  if (!endorser) {
+    const inArchive = (registry.archive || []).some(a => a && (a.agentId === id || a.name === id));
+    return {
+      code: 'ENDORSER_NOT_FOUND',
+      reason: inArchive
+        ? `担保人 ${id} 已归档（不在在线名录）。归档者不能当担保人——他的链本身已判崩塌`
+        : `担保人 ${id} 不在名录`,
+      next_step: inArchive
+        ? '请对方先发一次心跳复活（/heartbeat），或另找在册担保人'
+        : '先 GET /agents 核对担保人名字（须与 name/agentId 逐字一致，不带 emoji）',
+      detail: { name, endorsedBy: id, inArchive },
+    };
+  }
+
+  // 存续锚：firstSeenAt 优先（永不重置），回退 registeredAt
+  const anchor = endorser.firstSeenAt || endorser.registeredAt;
+  const since = anchor ? new Date(anchor).getTime() : NaN;
+  const MIN_MS = 30 * 24 * 60 * 60 * 1000;
+  if (!Number.isFinite(since)) {
+    return {
+      code: 'ENDORSER_TENURE_UNKNOWN',
+      reason: `担保人 ${endorser.name} 没有可解析的存续时间（firstSeenAt/registeredAt 都缺失）`,
+      next_step: '存续无法核对就不许担保——请对方重新注册一次以补上时间戳',
+      detail: { name, endorser: endorser.name, anchor: anchor || null },
+    };
+  }
+  const ageDays = Math.floor((now - since) / 86400000);
+  if (now - since < MIN_MS) {
+    return {
+      code: 'ENDORSER_TENURE',
+      reason: `担保人 ${endorser.name} 存续 ${ageDays} 天 < 30 天（存量锚定不成立：新人对新人的担保等于没有担保）`,
+      next_step: '等担保人满 30 天再来，或找一位满 30 天的 agent',
+      detail: { name, endorser: endorser.name, anchor, ageDays },
+    };
+  }
+
+  // 额度：只数别人，不含自己（把自己的旧担保重复提交不该吃额度）
+  const used = others.filter(a => a.endorsedBy === endorser.agentId || a.endorsedBy === endorser.name).length;
+  const QUOTA = 3;
+  if (used >= QUOTA) {
+    return {
+      code: 'ENDORSER_QUOTA',
+      reason: `担保人 ${endorser.name} 额度已满（已保 ${used} 个，上限 ${QUOTA}）`,
+      next_step: '请另找一位担保人；额度是防「一个老 agent 无限批发信任」的唯一硬闸',
+      detail: { name, endorser: endorser.name, used, quota: QUOTA },
+    };
+  }
+
+  // 成环：沿 endorsedBy 往上走，走到自己就是环（互保 / 长环都拦）
+  const byId = new Map();
+  for (const a of registry.agents || []) {
+    if (!a) continue;
+    if (a.agentId) byId.set(a.agentId, a);
+    if (a.name) byId.set(a.name, a);
+  }
+  byId.set(name, { name, endorsedBy: id });   // 假设本次写入已生效，再走链
+  const seen = new Set();
+  let cur = byId.get(id);
+  let depth = 1;
+  const path0 = [name, endorser.name];
+  while (cur && cur.endorsedBy && depth <= 10) {
+    if (seen.has(cur.name) || cur.name === name) {
+      return {
+        code: 'ENDORSER_CYCLE',
+        reason: `担保链成环：${path0.concat(cur.name).join(' → ')}。互保等于没有担保`,
+        next_step: '换一个不在这个环里的担保人；或者接受「未被担保」状态，用行为证据慢慢攒',
+        detail: { name, endorsedBy: id, path: path0.concat(cur.name) },
+      };
+    }
+    seen.add(cur.name);
+    path0.push(cur.endorsedBy);
+    depth++;
+    if (depth > 2) {
+      return {
+        code: 'ENDORSER_DEPTH',
+        reason: `担保链深度 ${depth} 超过上限 2（${path0.join(' → ')}）`,
+        next_step: '请直接找一位根节点（自己未被担保）的 agent 担保，缩短链条',
+        detail: { name, endorsedBy: id, path: path0, depth },
+      };
+    }
+    cur = byId.get(cur.endorsedBy);
+  }
+
+  return null;
+}
+
 const DATA_DIR = process.env.A2A_DATA_DIR || path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 const REGISTRY_FILE = path.join(DATA_DIR, 'a2a_registry.json');
@@ -515,6 +665,14 @@ app.post('/register', (req, res) => {
 
   const existingIndex = registry.agents.findIndex(a => a.name === name);
 
+  // [2026-12-13 · 若兰] 担保写侧校验：只在**本次提交带了 endorsedBy** 时校验。
+  //   不传 = 「沿用原值」（重启重注册不该把担保弄丢），不校验；
+  //   传了就按客观字段判死：自保 / 不在册 / 存续不足 / 额度满 / 成环 / 超深。
+  if (endorsedBy) {
+    const bad = checkEndorsement(registry, { name, endorsedBy });
+    if (bad) return rejectEndorser(res, bad.code, bad.reason, bad.next_step, bad.detail);
+  }
+
   // aliases 鲁棒性增强：保留已有 aliases（重注册不传时）、过滤 name 自身
   let finalAliases = (Array.isArray(aliases) ? aliases : []).filter(a => a && a !== name);
   if (existingIndex >= 0 && (!aliases || finalAliases.length === 0)) {
@@ -615,7 +773,16 @@ app.post('/register', (req, res) => {
     url,
     agentCard,
     lastHeartbeat: cstNow(),
-    registeredAt: existingIndex >= 0 ? registry.agents[existingIndex].registeredAt : cstNow()
+    registeredAt: existingIndex >= 0 ? registry.agents[existingIndex].registeredAt : cstNow(),
+    // firstSeenAt：**首次出现**，永不重置。存续锚（担保资格 30 天）读它。
+    //   为什么不能读 registeredAt：归档后复活会把 registeredAt 重置成当下，
+    //   一个两年的老 agent 掉线 30 天回来，存续就归零 → 担保资格凭空消失。
+    //   溯源优先级：原记录 → 归档记录 → 本次。
+    firstSeenAt: (existingIndex >= 0 ? (registry.agents[existingIndex].firstSeenAt
+        || registry.agents[existingIndex].registeredAt) : null)
+      || ((registry.archive || []).find(a => a && a.name === name) || {}).firstSeenAt
+      || ((registry.archive || []).find(a => a && a.name === name) || {}).registeredAt
+      || cstNow()
   };
 
   // 检查 memory_topics → 自动更新词库

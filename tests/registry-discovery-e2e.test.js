@@ -175,12 +175,25 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     check('⑥a 带担保人注册成功', r.status === 200);
     check('⑥b 担保链深度落库 = 1', r.json.agent.endorsementDepth === 1, '实际=' + r.json.agent.endorsementDepth);
 
+    // [2026-12-13 · 5.4.2] 这一条**故意改判**：原断言「新人保新人 → 深度 2」写的是
+    //   纯读侧时代的期望。5.4.2 把担保规则搬到写侧后，「新人（存续 0 天）当担保人」
+    //   必须被拒 —— 否则读侧 assessEndorsement 会判它「存续未满 30 天」，
+    //   而写入却返回 200，正是「注册成功 ≠ 担保有效」的假绿。
     r = await req('POST', '/register', {
       name: '互保人', host: 'b2.example', port: 3100,
       capabilities: { '跑回归': {} }, endorsedBy: 'b1@h:3100', agentId: 'b2@h:3100',
     });
-    check('⑥c 新人保新人 → 深度 2（上限内但浅）', r.json.agent.endorsementDepth === 2,
-      '实际=' + r.json.agent.endorsementDepth);
+    check('⑥c 新人保新人 → 写侧拒收（ENDORSER_TENURE）',
+      r.status === 409 && r.json.code === 'ENDORSER_TENURE',
+      `http=${r.status} code=${r.json && r.json.code}`);
+
+    // ⑥e 正的：老担保人保第二个人（额度未满）仍应通过，深度 1
+    r = await req('POST', '/register', {
+      name: '被保人二', host: 'b3.example', port: 3100,
+      capabilities: { '跑回归': {} }, endorsedBy: 'old@h:3100', agentId: 'b3@h:3100',
+    });
+    check('⑥e 老担保人保第二个 → 深度 1', r.status === 200 && r.json.agent.endorsementDepth === 1,
+      `http=${r.status} depth=${r.json && r.json.agent && r.json.agent.endorsementDepth}`);
 
     r = await req('POST', '/v1/ard/search', { query: { text: '跑回归' } });
     const b1 = r.json.results.find(x => x.displayName === '被保人');

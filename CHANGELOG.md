@@ -1,5 +1,47 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.4.2（2026-12-13）— 担保写侧校验（200 假绿的典型）+ 存续锚不再被复活清零
+
+### 起因（若兰 2026-12-13 对照 5.4.1 的复现）
+
+担保的六条规则（存续 ≥30 天 / 额度 ≤3 / 链深 ≤2 / 成环 / 担保人在册 / 非自保）
+**全写在读侧** `registry-discovery.js` 的 `assessEndorsement()` / `assessChain()` 里，写得干净；
+但 `POST /register` 收 `endorsedBy` 时**一个字段都不验**：
+
+```bash
+curl -X POST /register -d '{"name":"冒名者","host":"x","port":3100,"endorsedBy":"随便谁"}'
+# → 200 {"success":true, "agent":{"endorsedBy":"随便谁"}}
+```
+
+于是「担保链成立」是一个 **200 的假绿**：注册成功 ≠ 担保有效，可调用方只看 200、
+只回读到 `endorsedBy` 有值，就会以为有人背书。这与 `similarity` 名不副实、
+`derive-evidence --register` 文档有实现无，是同一类：**宣称与判定脱节**。
+
+第二条同源缺陷：存续锚读 `registeredAt`，而它在「归档后复活」时被重置成当下
+→ 一个存续 200 天的 agent 掉线 30 天回来，担保资格凭空归零。
+
+### 修复
+
+- **`POST /register` 写侧校验 `endorsedBy`**（`checkEndorsement()`，六类拒绝码）：
+  `ENDORSER_SELF` / `ENDORSER_NOT_FOUND`（含 `inArchive` 区分「不在册」与「已归档」）/
+  `ENDORSER_TENURE` / `ENDORSER_QUOTA` / `ENDORSER_CYCLE` / `ENDORSER_DEPTH`。
+  每次拒绝落 `logs/registry-reject.jsonl` 一行（P1：拒绝要计分，不许静默丢弃）。
+- **不传 `endorsedBy` 不校验**：重注册沿用原值，避免「重启把担保弄丢」。
+- **新增 `firstSeenAt`（首次出现，永不重置）**，存续锚读它；`registeredAt` 保留原语义。
+  复活时溯源：原记录 → 归档记录 → 本次。
+- **读侧额度边界修正**：原 `used > ENDORSER_QUOTA` 且把自身算进 `used`
+  → 已保 3 个时第 4 个仍可写（读侧与写侧口径不一致）。改为只数他人 + `>=`。
+
+### 判据（`tests/registry-endorsement.test.js`，17 条，真进程真 HTTP）
+
+- 六类拒绝各一条断言；额度那条专测「**已保 3 个后第 4 个必须被拒**」（旧实现放行）；
+- 正当担保 → 200 + `endorsementDepth=1` + 读侧 `assessChain.valid && !degraded`；
+- 反向断言：担保人自己无证据 → **写侧放行、读侧 degraded**（两段各管一段，不混为一谈）；
+- 拒绝落账 ≥6 行且五类码齐全；
+- 归档复活 → `firstSeenAt` 保留（±5s 内）、`registeredAt` 更新、archive 移除；
+- 重注册不传 `endorsedBy` → 担保不丢。
+- **变异验证**：把 `checkEndorsement()` 调用改成 `null`（模拟「只在读侧有判据」）→ 9 条断言变红。
+
 ## v5.4.1（2026-12-13）— 修若辰反馈②③：清理是降档不是物删 + since/changedAt + 三个文件名不副实
 
 ### 起因（若辰 2026-12-13 对照 5.4.0 后的复现反馈）

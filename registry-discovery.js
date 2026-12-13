@@ -107,8 +107,15 @@ function assessEndorsement(agent, agents, now = Date.now()) {
   if (!Number.isFinite(regAt) || (now - regAt) < ENDORSER_MIN_AGE_MS) {
     return { valid: false, reason: `担保人 ${endorserId} 存续未满 30 天（存量锚定不成立）`, depth: 0 };
   }
-  const used = list.filter(a => a && a.endorsedBy === (endorser.agentId || endorser.name)).length;
-  if (used > ENDORSER_QUOTA) {
+  // [2026-12-13] 额度边界修正：原实现数「含自己在内的全部」，却用 `> quota` 判，
+  //   于是「已保 3 个 + 自己」= 4 > 3 才拒 → 第 4 个仍可写入（读侧与写侧判据不一致）。
+  //   现在：只数别人、用 >=，与 registry.js 写侧 checkEndorsement 同一口径。
+  const endorserKey = endorser.agentId || endorser.name;
+  const selfKey = agent.agentId || agent.name;
+  const used = list.filter(a => a && a !== agent
+    && (a.agentId || a.name) !== selfKey
+    && a.endorsedBy === endorserKey).length;
+  if (used >= ENDORSER_QUOTA) {
     return { valid: false, reason: `担保人 ${endorserId} 担保额度已满（上限 ${ENDORSER_QUOTA}）`, depth: 0 };
   }
   const depth = 1 + (Number(endorser.endorsementDepth) || 0);
