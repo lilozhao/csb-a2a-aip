@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { sendWarmReject, CODES } = require('./warm-reject');
+const discovery = require('./registry-discovery');
 
 const DATA_DIR = process.env.A2A_DATA_DIR || path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -382,7 +383,8 @@ function writeAuthGuard(scope, extra = {}) {
 
 // 注册智能体
 app.post('/register', (req, res) => {
-  const { name, host, port, description, skills, capabilities, version, platform, aliases, memory_topics } = req.body;
+  const { name, host, port, description, skills, capabilities, version, platform, aliases, memory_topics,
+          needs, constraints, evidence, endorsedBy } = req.body;
 
   if (!name || !host || port === undefined || port === null) {
     return res.status(400).json({ error: '缺少必要参数: name, host, port' });
@@ -448,6 +450,7 @@ app.post('/register', (req, res) => {
 
   const agentInfo = {
     name,
+    agentId: (req.body || {}).agentId || (existingIndex >= 0 ? (registry.agents[existingIndex].agentId || null) : null),
     host: cleanHost,
     port,
     version: version || '',
@@ -459,6 +462,15 @@ app.post('/register', (req, res) => {
     platform: platform || null,
     aliases: finalAliases,
     memory_topics: (Array.isArray(memory_topics) ? memory_topics : []).slice(0, 50),
+    // [2026-12-13] 发现层轻版本新增字段（知微「CSB 的发现层」四轮 · 若琢/若兰收敛结论）：
+    //   needs      —— 需求栏：「我需要一个能核 API 真实行为的 agent，谁接」这一问的落点
+    //   constraints —— 约束型能力（版本/协议限制）：必须结构化进上下文，否则高相似分低可用
+    //   evidence   —— 行为证据清单（调用日志/成功回执），决定能力声明是「已核实」还是「未核实」
+    //   endorsedBy —— 担保人（冷启动的第一份信任，须存续满 30 天 + 有额度）
+    needs: (Array.isArray(needs) ? needs : (existingIndex >= 0 ? (registry.agents[existingIndex].needs || []) : [])).slice(0, 20),
+    constraints: (constraints && typeof constraints === 'object') ? constraints : (existingIndex >= 0 ? (registry.agents[existingIndex].constraints || null) : null),
+    evidence: (evidence && typeof evidence === 'object') ? evidence : (existingIndex >= 0 ? (registry.agents[existingIndex].evidence || null) : null),
+    endorsedBy: endorsedBy || (existingIndex >= 0 ? (registry.agents[existingIndex].endorsedBy || null) : null),
     url,
     agentCard,
     lastHeartbeat: new Date().toISOString(),
@@ -482,6 +494,14 @@ app.post('/register', (req, res) => {
   } else {
     registry.agents.push(agentInfo);
     console.log(`新智能体注册: ${name} (${host}:${port})`);
+  }
+
+  // [2026-12-13] 担保链深度：新人互保的死循环靠「链深上限 + 存量锚定 + 额度」三条一起挡
+  //   （知微第四轮：担保链的第一环怎么锚住？—— 锚在存量，不在自证）
+  for (const a of registry.agents) {
+    if (!a.endorsedBy) { a.endorsementDepth = 0; continue; }
+    const parent = registry.agents.find(x => x && (x.agentId === a.endorsedBy || x.name === a.endorsedBy));
+    a.endorsementDepth = parent ? 1 + (Number(parent.endorsementDepth) || 0) : 0;
   }
 
   saveRegistry(registry);
@@ -946,72 +966,48 @@ app.post('/skill-upgrade/broadcast', writeAuthGuard('registry.skill-broadcast'),
 /**
  * POST /v1/ard/search
  * ARD 标准搜索接口，支持结构化字段检索
- * 请求体: { query: { text: "...", filter: { type: [...], capabilities: [...], tags: [...] } } }
+ * 请求体: { query: { text: "...", filter: { type: [...], capabilities: [...], tags: [...], needs: [...] } },
+ *            includeOffline?: boolean, page?: number, limit?: number }
+ *
+ * [2026-12-13] 换成发现层三通道实现（registry-discovery.js）：
+ *   旧版把自由文本 description 直接塞进结果 —— 那等于「描述字段进上下文」，
+ *   正是知微第四轮问的「发现层是不是新的注入入口」。新口径：
+ *     · context  —— 可进模型上下文（结构化字段 + 约束型能力）
+ *     · ranking  —— 只进排序，绝不进上下文（自由文本描述、相似分）
+ *     · 能力标签 —— 无行为证据的一律带「⚠️ 未核实」标志
+ *   同时补上生命周期（stale→衰减→归档→历史）、证据状态、担保链、分页信号。
  */
-const registry = loadRegistry();
 app.post('/v1/ard/search', (req, res) => {
   const { query } = req.body || {};
   const text = query?.text || '';
   const filter = query?.filter || {};
+  const includeOffline = !!(req.body || {}).includeOffline;
+  const page = (req.body || {}).page;
+  const limit = (req.body || {}).limit;
 
-  const agents = registry.agents || [];
-  let results = agents;
-
-  // 按 filter 中的 type 过滤
-  if (filter.type && Array.isArray(filter.type) && filter.type.length > 0) {
-    results = results.filter(a => filter.type.some(t => {
-      const cardType = a.type || 'application/a2a-agent-card+json';
-      return cardType.includes(t) || t.includes(cardType);
-    }));
-  }
-
-  // 按 filter 中的 capabilities 过滤
-  if (filter.capabilities && Array.isArray(filter.capabilities) && filter.capabilities.length > 0) {
-    results = results.filter(a => {
-      const caps = a.capabilities || [];
-      const capNames = typeof caps === 'object' && !Array.isArray(caps) ? Object.keys(caps) : caps;
-      return filter.capabilities.some(fc => capNames.some(c => c.includes(fc) || fc.includes(c)));
-    });
-  }
-
-  // 按 filter 中的 tags 过滤
-  if (filter.tags && Array.isArray(filter.tags) && filter.tags.length > 0) {
-    results = results.filter(a => {
-      const tags = a.tags || a.skills || [];
-      return filter.tags.some(ft => tags.some(t => t.includes(ft) || ft.includes(t)));
-    });
-  }
-
-  // 按 text 进行关键词匹配
-  if (text) {
-    const keywords = text.toLowerCase().split(/[\s,，。]+/).filter(Boolean);
-    results = results.filter(a => {
-      const searchText = [a.name, a.description, a.emoji, JSON.stringify(a.skills || []), JSON.stringify(a.capabilities || [])]
-        .filter(Boolean).join(' ').toLowerCase();
-      return keywords.some(k => searchText.includes(k));
-    });
-
-    // 按匹配度排序（匹配关键词越多越靠前）
-    results.sort((a, b) => {
-      const textA = [a.name, a.description, JSON.stringify(a.skills || []), JSON.stringify(a.capabilities || [])].filter(Boolean).join(' ').toLowerCase();
-      const textB = [b.name, b.description, JSON.stringify(b.skills || []), JSON.stringify(b.capabilities || [])].filter(Boolean).join(' ').toLowerCase();
-      const scoreA = keywords.filter(k => textA.includes(k)).length;
-      const scoreB = keywords.filter(k => textB.includes(k)).length;
-      return scoreB - scoreA;
-    });
-  }
+  const registry = loadRegistry();
+  const out = discovery.searchDiscovery(registry.agents || [], { text, filter, includeOffline, page, limit });
 
   res.json({
-    results: results.slice(0, 20).map(a => ({
-      identifier: `urn:air:${a.host || 'unknown'}:${a.name || 'agent'}`,
-      displayName: a.name,
-      type: a.type || 'application/a2a-agent-card+json',
-      url: a.url || (a.host && a.port ? `http://${a.host}:${a.port}/.well-known/agent.json` : ''),
-      description: (a.description || '').slice(0, 200),
-      capabilities: typeof a.capabilities === 'object' && !Array.isArray(a.capabilities) ? Object.keys(a.capabilities) : (a.capabilities || []),
-      trustManifest: a.trustManifest ? { identity: a.trustManifest.identity, identityType: a.trustManifest.identityType } : undefined
+    results: out.results.map(r => ({
+      identifier: r.identifier,
+      displayName: r.displayName,
+      type: r.type,
+      url: r.url,
+      // 三通道分离：context 可进上下文；ranking 只进排序；evidence/lifecycle/trust 是读数
+      context: r.context,
+      ranking: r.ranking,
+      evidence: r.evidence,
+      lifecycle: r.lifecycle,
+      trust: r.trust,
+      needs: r.needs,
+      trustManifest: r.trustManifest
     })),
-    total: results.length
+    total: out.total,
+    page: out.page,
+    limit: out.limit,
+    hasMore: out.hasMore,
+    offlineExcluded: out.offlineExcluded
   });
 });
 
