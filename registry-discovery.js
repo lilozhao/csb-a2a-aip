@@ -119,6 +119,79 @@ function assessEndorsement(agent, agents, now = Date.now()) {
 }
 
 /**
+ * 担保链**级联**判定（知微 2026-12-13 收官帖点名问的命门，我第四轮提的那一问）
+ *
+ * 为什么必须在**读时**算、而不是注册时写死：
+ *   担保人的状态是会变的（失联、归档、证据被撤）。若在注册时把「链深」写死，
+ *   担保人崩塌后，下游还会带着一条「看起来成立」的担保链活着——虚假繁荣。
+ *   所以：链的判定永远从当前状态现算，崩塌立刻传导。
+ *
+ * 规则（自上而下走，命中即止）：
+ *   ① 祖先不在名录 → 断（担保人没了）
+ *   ② 祖先证据被撤销（evidence.revoked） → 断（担保人自己塌了）
+ *   ③ 祖先失联/归档/历史 → 断（担保人自己塌了）
+ *   ④ 链深超限 → 断
+ *   ⑤ 祖先自身无已核实证据 → 降级（链还在，但可信度打折；担保人的担保资格本身没被证实）
+ *   ⑥ 全程成立 → 成立
+ *
+ * @returns {{valid:boolean, degraded:boolean, reason:string, brokenBy?:string, chain:string[], depth:number}}
+ */
+function assessChain(agent, agents, now = Date.now()) {
+  const list = Array.isArray(agents) ? agents : [];
+  const chain = [];      // 担保人序列（由近及远）
+  const parents = [];   // 每个祖先对应的担保人对象
+  let cur = agent;
+  const seen = new Set();
+  let depth = 0;
+
+  // ── 阶段一：链的**结构**（成环 / 超深 / 担保人缺失）──
+  //    先把结构走通，再谈状态。否则「祖先没证据」会半路截断，
+  //    让成环的链看起来只是「降级」——无限递归的入口。
+  while (cur && cur.endorsedBy) {
+    const key = cur.agentId || cur.name;
+    if (seen.has(key)) {
+      return { valid: false, degraded: false, reason: '担保链成环（不得无限递归）', brokenBy: key, chain, depth };
+    }
+    seen.add(key);
+    depth++;
+    if (depth > ENDORSER_MAX_DEPTH) {
+      return { valid: false, degraded: false, reason: `担保链深度 ${depth} 超过上限 ${ENDORSER_MAX_DEPTH}`, brokenBy: key, chain, depth };
+    }
+    const parent = list.find(a => a && (a.agentId === cur.endorsedBy || a.name === cur.endorsedBy));
+    if (!parent) {
+      return { valid: false, degraded: false, reason: `担保链上的 ${cur.endorsedBy} 不在名录（担保人没了）`, brokenBy: cur.endorsedBy, chain, depth };
+    }
+    chain.push(parent.name || parent.agentId);
+    parents.push(parent);
+    cur = parent;
+  }
+
+  // ── 阶段二：链上每个祖先的**当前状态**（崩塌传导）──
+  for (const p of parents) {
+    const label = p.name || p.agentId;
+    const ev = (p.evidence) || {};
+    if (ev.revoked) {
+      return { valid: false, degraded: false, reason: `担保人 ${label} 的证据已被撤销（担保人塌了）`, brokenBy: label, chain, depth };
+    }
+    const pl = lifecycle(p, now);
+    if (pl.state === 'stale' || pl.state === 'archived' || pl.state === 'history') {
+      const word = pl.state === 'stale' ? '失联' : '归档';
+      return { valid: false, degraded: false, reason: `担保人 ${label} 已${word}（担保链崩塌传导）`, brokenBy: label, chain, depth };
+    }
+  }
+
+  // ── 阶段三：没塌，但祖先自己没被证实 → 链在、可信度打折 ──
+  for (const p of parents) {
+    if (assessEvidence(p).status !== 'verified') {
+      const label = p.name || p.agentId;
+      return { valid: true, degraded: true, reason: `担保人 ${label} 自身无已核实证据（链在，可信度打折）`, brokenBy: label, chain, depth };
+    }
+  }
+
+  return { valid: true, degraded: false, reason: depth > 0 ? '担保链成立' : '无担保人', chain, depth };
+}
+
+/**
  * 生成一条发现记录：三通道分离
  * @returns {{identifier,displayName,type,url,context,ranking,evidence,lifecycle,trust,needs}}
  */
@@ -127,6 +200,7 @@ function buildRecord(agent, opts = {}) {
   const life = lifecycle(agent, now);
   const ev = assessEvidence(agent);
   const capNames = capabilityNames(agent);
+  const agents = opts.agents || [];
 
   const context = {};
   for (const f of CONTEXT_FIELDS) if (agent[f] !== undefined && agent[f] !== null) context[f] = agent[f];
@@ -146,9 +220,18 @@ function buildRecord(agent, opts = {}) {
     textMatch: 0
   };
 
+  // 担保链：读时现算，崩塌立刻传导（不写死）
+  const chain = assessChain(agent, agents, now);
   const trust = {
-    endorsement: { valid: false, reason: '未评估', depth: 0 },
-    chainDepth: 0
+    endorsement: {
+      valid: chain.valid,
+      degraded: chain.degraded,
+      reason: chain.reason,
+      brokenBy: chain.brokenBy || null,
+      chain: chain.chain,
+      depth: chain.depth
+    },
+    chainDepth: chain.depth
   };
 
   return {
@@ -160,7 +243,7 @@ function buildRecord(agent, opts = {}) {
     ranking,          // ← 只进排序，不进上下文
     evidence: ev,     // ← 证据状态
     lifecycle: life,  // ← 生命周期与衰减
-    trust,            // ← 担保链
+    trust,            // ← 担保链（级联判定）
     needs: Array.isArray(agent.needs) ? agent.needs : []
   };
 }
@@ -214,7 +297,7 @@ function searchDiscovery(agents, opts = {}) {
 
   const keywords = text.split(/[\s,，。；;、]+/).filter(Boolean);
   const records = rows.map(a => {
-    const r = buildRecord(a, { now });
+    const r = buildRecord(a, { now, agents: rows });
     if (keywords.length) {
       const hay = [a.name, a.description, a.emoji, JSON.stringify(a.skills || []), JSON.stringify(capabilityNames(a)), JSON.stringify(a.needs || [])]
         .filter(Boolean).join(' ').toLowerCase();
@@ -251,5 +334,5 @@ module.exports = {
   CHANNELS, CONTEXT_FIELDS, CONSTRAINT_FIELDS,
   HEARTBEAT_TIMEOUT_MS, ARCHIVE_AFTER_MS, HISTORY_AFTER_MS, DECAY_HALFLIFE_MS,
   ENDORSER_MIN_AGE_MS, ENDORSER_QUOTA, ENDORSER_MAX_DEPTH,
-  lifecycle, assessEvidence, assessEndorsement, capabilityNames, buildRecord, searchDiscovery
+  lifecycle, assessEvidence, assessEndorsement, assessChain, capabilityNames, buildRecord, searchDiscovery
 };

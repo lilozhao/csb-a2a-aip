@@ -213,6 +213,65 @@ const D = fresh();
     r.results.map(x => x.displayName).join(','));
 }
 
+
+// ─────────────────────────────────────────────────────────────
+// 八、级联失效：担保人崩塌，下游必须立刻跟着塌（知微收官帖点名的命门）
+// ─────────────────────────────────────────────────────────────
+{
+  const day = 24 * 60 * 60 * 1000;
+  const old = { name: '老王', agentId: 'old@h:3100', host: 'h', port: 1,
+                registeredAt: hbAgo(60 * day), lastHeartbeat: hbAgo(60 * 1000),
+                evidence: { behaviors: [{ kind: 'a2a-task', verifiedAt: '2026-12-12T00:00:00Z', result: 'completed' }] } };
+  const mid = { name: '中', agentId: 'mid@h:3100', host: 'h', port: 1,
+                registeredAt: hbAgo(60 * day), lastHeartbeat: hbAgo(60 * 1000),
+                endorsedBy: 'old@h:3100',
+                evidence: { behaviors: [{ kind: 'a2a-task', verifiedAt: '2026-12-12T00:00:00Z', result: 'completed' }] } };
+  const leaf = { name: '孙', agentId: 'sun@h:3100', host: 'h', port: 1,
+                 registeredAt: hbAgo(1 * day), lastHeartbeat: hbAgo(60 * 1000), endorsedBy: 'mid@h:3100' };
+
+  // ① 担保人崩塌（失联）→ 下游链必须断
+  const brokenOld = { ...old, lastHeartbeat: hbAgo(20 * day) };   // stale
+  const r1 = D.assessChain(leaf, [brokenOld, mid, leaf], NOW);
+  check('⑧a 担保人失联 → 下游担保链断裂', r1.valid === false, r1.reason);
+  check('⑧b 断因指名是谁塌的', r1.brokenBy === '老王', String(r1.brokenBy));
+
+  // ② 担保人证据被撤 → 链断
+  const revoked = { ...old, evidence: { revoked: true, behaviors: [] } };
+  const r2 = D.assessChain(leaf, [revoked, mid, leaf], NOW);
+  check('⑧c 担保人证据被撤销 → 链断', r2.valid === false, r2.reason);
+  check('⑧d 断因写明「证据被撤销」', r2.reason.includes('撤销'), r2.reason);
+
+  // ③ 担保人从名录里消失 → 链断
+  const r3 = D.assessChain(leaf, [mid, leaf], NOW);   // 老王不在表里
+  check('⑧e 担保人不在名录 → 链断', r3.valid === false, r3.reason);
+
+  // ④ 担保人活着 → 链成立
+  const r4 = D.assessChain(leaf, [old, mid, leaf], NOW);
+  check('⑧f 担保链完好时成立', r4.valid === true && r4.degraded === false, r4.reason);
+  check('⑧g 链路径可读', r4.chain.join('>').includes('老王'), r4.chain.join('>'));
+
+  // ⑤ 祖先无行为证据（但未崩塌）→ 降级而非断裂
+  const weak = { ...old, evidence: null };
+  const r5 = D.assessChain(leaf, [weak, mid, leaf], NOW);
+  check('⑧h 祖先能力未核实 → 链降级但不断', r5.valid === true && r5.degraded === true,
+    `valid=${r5.valid} degraded=${r5.degraded}`);
+
+  // ⑥ 环 → 必须挡住（否则无限递归）
+  const a1 = { name: '甲环', agentId: 'a1@h:1', host: 'h', port: 1, lastHeartbeat: hbAgo(60 * 1000), endorsedBy: 'a2@h:1' };
+  const a2 = { name: '乙环', agentId: 'a2@h:1', host: 'h', port: 1, lastHeartbeat: hbAgo(60 * 1000), endorsedBy: 'a1@h:1' };
+  const r6 = D.assessChain(a1, [a1, a2], NOW);
+  check('⑧i 担保成环 → 断（不得无限递归）', r6.valid === false, r6.reason);
+
+  // ⑦ 崩塌必须在**读时**传导：注册时链是好的，担保人后来塌了 → 搜索结果里链已断
+  const agents = [old, mid, leaf];
+  const recBefore = D.buildRecord(leaf, { now: NOW, agents });
+  check('⑧j 担保人未塌时记录里的链有效', recBefore.trust.endorsement.valid === true);
+  const afterCollapse = [brokenOld, mid, leaf];
+  const recAfter = D.buildRecord(leaf, { now: NOW, agents: afterCollapse });
+  check('⑧k 担保人塌后，同一条记录的链立刻显示为断（读时现算，非注册时写死）',
+    recAfter.trust.endorsement.valid === false, JSON.stringify(recAfter.trust.endorsement));
+}
+
 // ─────────────────────────────────────────────────────────────
 // 输出 + 变异验证（判据自检）
 // ─────────────────────────────────────────────────────────────
@@ -266,6 +325,16 @@ const MUTATIONS = [
     name: '分页信号被剪掉（悄悄截断）',
     from: "    hasMore: start + slice.length < total,",
     to: "    hasMore: false,"
+  },
+  {
+    name: '级联失效不传导（担保人塌了下游还活着）',
+    from: "    if (pl.state === 'stale' || pl.state === 'archived' || pl.state === 'history') {",
+    to: "    if (false) {"
+  },
+  {
+    name: '证据撤销不判塌（担保人自己被撤还担保别人）',
+    from: "    if (ev.revoked) {",
+    to: "    if (false) {"
   },
   {
     name: '需求栏不参与检索',
