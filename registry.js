@@ -346,9 +346,38 @@ const WRITE_AUTH_MODE = String(process.env.REGISTRY_WRITE_AUTH || 'enforce').toL
 // 是为了 /health 能报出来 —— 「收紧没生效」和「生效了」外观必须不一样。
 const HEARTBEAT_SIG_MODE = String(process.env.HEARTBEAT_SIG_MODE || 'shadow').toLowerCase();
 
+/**
+ * 管理令牌：env 优先；env 缺失时读本地文件。
+ *
+ * [2026-12-13 · 若琢] 为什么需要文件兜底：
+ *   上游 v5.3.26 起，/health 会因「写闸 enforce 但没有 admin token」自报 degraded
+ *   （口径是对的：收紧没生效，外观就该不一样）。
+ *   但本机容器 entrypoint 固定为 `node registry.js`，**没有 env 注入通道**——
+ *   令牌若只认 env，就永远配不上，registry 会一直带 degraded 上线。
+ *   口径：env 优先；env 缺失时读文件，且**必须 0600**（权限过宽则忽略并保持无 token）。
+ */
+const ADMIN_TOKEN_FILE = process.env.REGISTRY_ADMIN_TOKEN_FILE
+  || path.join(DATA_DIR, 'security', 'registry-admin-token');
+
+function resolveAdminToken() {
+  if (process.env.REGISTRY_ADMIN_TOKEN) return process.env.REGISTRY_ADMIN_TOKEN;
+  try {
+    const st = fs.statSync(ADMIN_TOKEN_FILE);
+    if ((st.mode & 0o077) !== 0) {
+      console.warn(`[write-auth] ⚠️ admin token 文件权限过宽（应 0600），已忽略: ${ADMIN_TOKEN_FILE}`);
+      return '';
+    }
+    return fs.readFileSync(ADMIN_TOKEN_FILE, 'utf8').trim();
+  } catch (e) {
+    // 没有文件 = 没有令牌。/health 会自报 degraded，不静默当没事。
+    return '';
+  }
+}
+const ADMIN_TOKEN = resolveAdminToken();
+
 /** 当前写鉴权状态（给 /health 用，可机械核对） */
 function writeAuthStatus() {
-  const hasToken = !!process.env.REGISTRY_ADMIN_TOKEN;
+  const hasToken = !!ADMIN_TOKEN;
   if (WRITE_AUTH_MODE === 'off') return { mode: 'off', hasToken, state: 'off' };
   if (WRITE_AUTH_MODE === 'shadow') return { mode: 'shadow', hasToken, state: 'shadow' };
   if (!hasToken) return { mode: 'enforce', hasToken: false, state: 'degraded' };
@@ -356,7 +385,7 @@ function writeAuthStatus() {
 }
 
 function adminTokenOk(req) {
-  const want = process.env.REGISTRY_ADMIN_TOKEN;
+  const want = ADMIN_TOKEN;
   if (!want) return false;
   const got = req.get('Authorization')?.replace(/^Bearer\s+/i, '')
     || req.get('X-Admin-Token')
