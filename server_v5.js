@@ -771,6 +771,15 @@ if (securityAdapter.source === 'csb-security' && handshakeAIDPath && handshakeKe
       onSession: (session) => trustBridge.registerHandshakeSession(session),
     }));
     console.log(`[A2A] ✅ 对等握手端点已启用: /a2a/handshake (${calleeAID.agent_id})`);
+    // [2026-12-13 · 若琢] 上游的洞：security-adapter 导出了 markHandshakeMounted /
+    //   markAnomalyEnabled，但**全代码库没有任何地方调用** → /health 的 checks.security
+    //   永远拿不到 handshakeMounted=true，于是即使握手端点确实挂上了，
+    //   /health 也永远报「csb-security（握手未挂载）」并自 degraded。
+    //   「能力在但监控看不见」和「能力不在」长得一样 —— 这正是 F-09 想解决的那类事。
+    //   这里只是**如实记录已挂载**，不改握手行为。
+    try {
+      if (typeof securityAdapter.markHandshakeMounted === 'function') securityAdapter.markHandshakeMounted(true);
+    } catch (e) { /* 记不上就记不上，不影响握手 */ }
     console.log(`[A2A]    allowedScopes: [${allowedScopes.join(', ')}]`);
   } catch (e) {
     console.warn('[A2A] ⚠️ 握手端点启用失败（AID/密钥配置错误）:', e.message);
@@ -1250,7 +1259,16 @@ app.get('/health', (req, res) => {
   //   现在把三项补进来，并且每项都给出可机械核对的字段（不是散文）。
   // ══════════════════════════════════════════════════════════════════
   const e2eCheck = (() => {
-    try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
+    try {
+      const st = e2eManager.getStats();
+      // [2026-12-13 · 若琢] 字段名错配：getStats() 返回的是 **status**（三态），
+      //   上游自己的注释也写着「新代码一律读 status，不要读 enabled」——
+      //   但这里的判据读的是 e2eCheck.state ⇒ 永远是 undefined ⇒
+      //   /health 永远报「E2E unknown」，无论配没配主密钥都看不出区别。
+      //   这正是「读数失真」：它把「没配密钥」和「配了但出站未加密」压成同一句 unknown。
+      //   这里改成读 status（并保留 state 兜底，兼容旧实现）。
+      return { ...st, state: st.status || st.state || 'unknown' };
+    } catch (e) { return { status: 'unknown', state: 'unknown', reason: e.message }; }
   })();
   checks.e2e = {
     ok: e2eCheck.state === 'enabled',
