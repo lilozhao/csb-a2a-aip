@@ -13,6 +13,12 @@ const config = require('./config/loader');
  * 版本: 5.0.1 (A2A v0.6 + 分层提示词 v1) | 2026-07-24
  */
 
+// csb-core 依赖契约（§9 · 2026-12-16 接线）：启动即声明版本，不匹配就抛错 —— 不许静默降级。
+// 写法只认 "0.1"（主次相同）或 "0.1.0"（逐字相同）；没传版本同样抛错。
+const csbCore = require('./vendor/csb-core');
+const _coreCompat = csbCore.assertCompat('0.1', { who: 'csb-a2a-aip' });
+console.log(`[A2A] ✅ csb-core ${_coreCompat.actual} 兼容通过（expected ${_coreCompat.expected} · match ${_coreCompat.match}）`);
+
 const express = require('express');
 const http = require('http');
 const https = require('https');
