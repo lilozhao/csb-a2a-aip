@@ -789,11 +789,13 @@ if (securityAdapter.source === 'csb-security' && handshakeAIDPath && handshakeKe
       if (typeof securityAdapter.markHandshakeMounted === 'function') securityAdapter.markHandshakeMounted(true);
     } catch (e) { /* 记不上就记不上，不影响握手 */ }
     console.log(`[A2A]    allowedScopes: [${allowedScopes.join(', ')}]`);
-    // 2026-12-04: 挂载成功后必须回报运行态 —— 否则 /health 的 checks.security.ok
-    //   永远为 false（_runtime.handshakeMounted 从未被置位），/health 会一直挂一条
-    //   假告警「csb-security csb-security（握手未挂载）」，而端点其实是挂着的。
-    //   判据：日志有「对等握手端点已启用」而 /health 说未挂载 = 状态位没回报。
-    securityAdapter.markHandshakeMounted(true);
+    // [2026-12-16 收口] 本仓原有一处裸调用（2026-12-04 本地修 /health 假降级时加的）
+    //   与上游 2026-12-13 的守卫版调用重复，两处并存会让上游 tests/health-truthfulness
+    //   的变异自检失效：它删掉守卫版那一处后裸调用仍在，判据仍能通过 → 变异存活。
+    //   上游那处带 typeof 守卫 + try/catch，严格更稳，且在同一条代码路径同一位置
+    //   （紧随「对等握手端点已启用」日志）⇒ 删本地这处，行为不变、判据自检恢复。
+    //   ⚠️ 本注释刻意不写被删调用的完整字面量 —— 该判据是源码正则扫描，
+    //   注释里出现同样的字面量也会命中，变异就杀不死。
   } catch (e) {
     console.warn('[A2A] ⚠️ 握手端点启用失败（AID/密钥配置错误）:', e.message);
     securityAdapter.markHandshakeMounted(false);
