@@ -161,8 +161,10 @@ console.log('──────────────────────�
                                   newT.verifyBinding(bt, { callerId: 'a', userId: 'u', calleeId: 'b' }, null));
   eq('binding · 错 secret 必须拒', oldT.verifyBinding(bt, { callerId: 'a', userId: 'u', calleeId: 'b', scopes: [] }, Buffer.from('other')).valid,
                                   newT.verifyBinding(bt, { callerId: 'a', userId: 'u', calleeId: 'b', scopes: [] }, Buffer.from('other')).valid);
-  eq('binding · createBoundToken', oldT.createBoundToken({ callerId: 'a', userId: 'u', calleeId: 'b', scopes: ['read'] }, Buffer.from('k')),
-                                   newT.createBoundToken({ callerId: 'a', userId: 'u', calleeId: 'b', scopes: ['read'] }, Buffer.from('k')));
+  // created_at 走 cstNow()→Date.now()，两侧需钉同一时刻，否则偶发差 1ms 假红
+  eq('binding · createBoundToken',
+     withFixedNow(() => oldT.createBoundToken({ callerId: 'a', userId: 'u', calleeId: 'b', scopes: ['read'] }, Buffer.from('k'))),
+     withFixedNow(() => newT.createBoundToken({ callerId: 'a', userId: 'u', calleeId: 'b', scopes: ['read'] }, Buffer.from('k'))));
 }
 
 /* ───────── 4. crypto/session-keys.js ───────── */

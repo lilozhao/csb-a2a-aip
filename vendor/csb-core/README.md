@@ -20,6 +20,26 @@ protocol/    454 行   信封 / 身份 / scope（源 IP 被隧道抹掉时的责
 3. **依赖闭包不得逃出 core**：任何 require 指向 core 目录之外 → 门禁报红。
 4. **可拆卸**：单独 clone 本仓，A 类自带测试（`npm run test:standalone`）必须能裸跑通；B 类迁移期对照测试会 `exit 3` 并报「未运行」，不假装通过。
 
+## 依赖契约：调用方必须先声明版本
+
+嵌入方在启动时调用一次，**不匹配就退出，不许接着跑**：
+
+```js
+const core = require('csb-core');
+core.assertCompat('0.1', { who: 'csb-a2a-aip' }); // 通过 → 返回凭据；不匹配 → 抛错
+```
+
+| 情形 | 行为 |
+|---|---|
+| `"0.1"` 与内核主次版本相同 | ✅ 返回 `{ok:true, actual, expected, match:'minor'}` |
+| `"0.1.0"` 与内核逐字相同 | ✅ 返回 `{ok:true, ..., match:'exact'}` |
+| 主次/补丁不同 | ❌ 抛 `CSB_CORE_VERSION_MISMATCH`（带 `expected` / `actual` / `who`） |
+| 没传版本 | ❌ 抛 `CSB_CORE_VERSION_MISSING` —— **没有「默认最新」这种放行** |
+| 写成 `"latest"` / 四段号 | ❌ 抛 `CSB_CORE_VERSION_BAD_EXPECTED` |
+
+为什么是抛错而不是返回 `false`：`if (!ok) { /* 继续 */ }` 会把版本差伪装成判据错 ——
+同一条判据在两个版本上可能给出不同答案，静默降级比崩溃更难查。
+
 ## 测试：分两类，别混
 
 **A · 自带测试（独立 clone 即可跑）**
