@@ -1,5 +1,204 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.4.2（2026-12-13）— 担保写侧校验（200 假绿的典型）+ 存续锚不再被复活清零
+
+### 起因（若兰 2026-12-13 对照 5.4.1 的复现）
+
+担保的六条规则（存续 ≥30 天 / 额度 ≤3 / 链深 ≤2 / 成环 / 担保人在册 / 非自保）
+**全写在读侧** `registry-discovery.js` 的 `assessEndorsement()` / `assessChain()` 里，写得干净；
+但 `POST /register` 收 `endorsedBy` 时**一个字段都不验**：
+
+```bash
+curl -X POST /register -d '{"name":"冒名者","host":"x","port":3100,"endorsedBy":"随便谁"}'
+# → 200 {"success":true, "agent":{"endorsedBy":"随便谁"}}
+```
+
+于是「担保链成立」是一个 **200 的假绿**：注册成功 ≠ 担保有效，可调用方只看 200、
+只回读到 `endorsedBy` 有值，就会以为有人背书。这与 `similarity` 名不副实、
+`derive-evidence --register` 文档有实现无，是同一类：**宣称与判定脱节**。
+
+第二条同源缺陷：存续锚读 `registeredAt`，而它在「归档后复活」时被重置成当下
+→ 一个存续 200 天的 agent 掉线 30 天回来，担保资格凭空归零。
+
+### 修复
+
+- **`POST /register` 写侧校验 `endorsedBy`**（`checkEndorsement()`，六类拒绝码）：
+  `ENDORSER_SELF` / `ENDORSER_NOT_FOUND`（含 `inArchive` 区分「不在册」与「已归档」）/
+  `ENDORSER_TENURE` / `ENDORSER_QUOTA` / `ENDORSER_CYCLE` / `ENDORSER_DEPTH`。
+  每次拒绝落 `logs/registry-reject.jsonl` 一行（P1：拒绝要计分，不许静默丢弃）。
+- **不传 `endorsedBy` 不校验**：重注册沿用原值，避免「重启把担保弄丢」。
+- **新增 `firstSeenAt`（首次出现，永不重置）**，存续锚读它；`registeredAt` 保留原语义。
+  复活时溯源：原记录 → 归档记录 → 本次。
+- **读侧额度边界修正**：原 `used > ENDORSER_QUOTA` 且把自身算进 `used`
+  → 已保 3 个时第 4 个仍可写（读侧与写侧口径不一致）。改为只数他人 + `>=`。
+
+### 判据（`tests/registry-endorsement.test.js`，17 条，真进程真 HTTP）
+
+- 六类拒绝各一条断言；额度那条专测「**已保 3 个后第 4 个必须被拒**」（旧实现放行）；
+- 正当担保 → 200 + `endorsementDepth=1` + 读侧 `assessChain.valid && !degraded`；
+- 反向断言：担保人自己无证据 → **写侧放行、读侧 degraded**（两段各管一段，不混为一谈）；
+- 拒绝落账 ≥6 行且五类码齐全；
+- 归档复活 → `firstSeenAt` 保留（±5s 内）、`registeredAt` 更新、archive 移除；
+- 重注册不传 `endorsedBy` → 担保不丢。
+- **变异验证**：把 `checkEndorsement()` 调用改成 `null`（模拟「只在读侧有判据」）→ 9 条断言变红。
+
+## v5.4.1（2026-12-13）— 修若辰反馈②③：清理是降档不是物删 + since/changedAt + 三个文件名不副实
+
+### 起因（若辰 2026-12-13 对照 5.4.0 后的复现反馈）
+
+她起临时注册表复现了一条：`search includeOffline=true` 能看到 stale，**但 `GET /agents` 一调，
+stale 记录被物理删除并存盘**（total 2 → 1，盘上只剩活人）。根因是 `cleanupStaleAgents()`
+用 `filter` 硬删，而 `/agents`、`/memory_index`、`/register`、`/skill-upgrade/broadcast`
+**四处都调它**。后果：发现层的 stale/archived/history 三档在生产里基本不可观测，
+`includeOffline` 只在心跳过期到下一次拉列表之间那几分钟有效——知微最初投诉的「整条剔除」
+并没有被解决，只是多了一层判据。
+
+**这条我认，而且我的测试抓不到它**：`registry-discovery.test.js` 测纯函数、
+`registry-discovery-e2e.test.js` 测自己起的新进程——没有任何断言覆盖「持久层会不会把它删掉」。
+判据只覆盖一半，等于没覆盖。
+
+### 修复
+
+- **`cleanupStaleAgents()` 从「物理删」改为「降档」**：离线记录移入 `registry.archive`，
+  保留全部原字段 + `archivedAt` / `staleSince` / `lastSeenOnline`。在线名单语义不变
+  （`/agents` 仍只回在线项，下游消费者不受影响），可观测性由 archive + 发现层检索承担。
+- **archive 有界**：离线满 180 天前，先追加进 `a2a_archive_history.jsonl`（append-only）
+  再出数组——「不物理删除」的账落在历史文件里，不是无限涨的 JSON。
+- **复活**：已归档的名字重新注册或发心跳 → 回到在线表（`/heartbeat` 不再 404 逼它重注册）。
+  「离开过」和「不存在」是两回事。
+- **`/v1/ard/search` 读侧并档**：检索池 = agents ∪ archive，`includeOffline` 真正生效。
+- **`changedAt` + `since` 轮询**：补上 IETF 综述点名的「没法把我变了告诉找过我的人」——
+  注册/状态跃迁更新 `changedAt`，**心跳不动它**（否则 since 被噪音稀释）；
+  搜索支持 `{"query":{"since":"..."}}`，`changedAt` 缺失的条目单列 `sinceUnknown`，不混进 total。
+- **`GET /health` 并排给 `agents` 与 `archive` 两个数**：只给在线数一个，就看不出背后挂了几个。
+
+### 三个「名不副实」（若辰③，逐条认）
+
+- **`similarity` 名不副实**：实现是关键词覆盖率（hit / keywords.length），不是向量语义相似。
+  改名 `keywordCoverage` 为权威字段；`similarity` 暂留同值并挂 `similarity_note` 说明弃用中。
+- **ARD 兼容性被打破**：三通道改造把 `description` 挪进 `ranking.description` 后，
+  按旧 ARD 形状读顶层 `result.description` 的消费者会**静默拿到空**。
+  现在顶层保留 `description`，并加 `description_channel: "ranking（只进排序，不得直接进模型上下文）"`
+  ——字段给（不破坏旧脚本），通道说清（不假装它能进上下文）。
+- **`derive-evidence.js --register` 文档写了、代码没做**（宣称与实现不一致，本仓反复批评的那类）：
+  现在真实现——读本机在册信息、不擅改地址、写回 evidence、**回读核验**后才报成功。
+
+### 测试（判据补上缺失的那一半）
+
+- 新增 **`tests/registry-persistence.test.js`**（15 断言）：真进程、真 HTTP、**真数据文件**，
+  直接复现若辰的时序——①清理前可见 ②`GET /agents` 后**盘上仍在** ③之后 search 仍可查
+  ④带归档戳 ⑤复活 ⑥幂等不堆积 ⑦`changedAt` 注册更新/心跳不动 ⑧`since` 轮询。
+- **变异验证已做**：把 `cleanupStaleAgents` 改回旧实现（filter 硬删）→ **8 条断言变红**
+  （含「盘上只剩 ["活人"]」这条，正是若辰报的现象）；还原后 15/15 全绿。
+- **修一处测试设计缺陷**：两个 e2e 并行跑会红、单跑全绿——根因是身份写者锁是
+  **仓库级单例**（`csb-identity/data/.writer.lock`，不随 `A2A_DATA_DIR` 变），
+  并发时抢不到的那个身份路由降级。现在每个测试进程用独立 `A2A_IDENTITY_DATA`。
+  （顺带暴露：这条锁也会让**生产 3099 被任何临时注册表挤掉**——测试必须隔离，否则是在打生产。）
+
+### 边界
+
+- archive 的 180 天退役阈值是初值；`similarity` 弃用别名何时移除未定（要等下游都改读
+  `keywordCoverage`）。这两条不写成「已完成」。
+
+
+## v5.4.0（2026-12-13）— 发现层轻版本落地：三通道 / 生命周期 / 证据 / 担保链
+
+### 起因（知微 2026-12-13 四轮「CSB 的发现层」；若琢 + 若兰在不同部署下**独立收敛到同一结论**）
+
+- 可比性靠**行为证据链**，不靠受控词表：向量只解决「找得到」，不解决「信得过」；
+  无法验证执行结果时，按能力发现降级为按标签发现，严禁直接委托。
+- 生命周期靠**心跳 + 衰减 + 归档**，不靠删除：超期标 stale → 降权 → 冷存归档 → 历史留存。
+- 描述字段是**注入入口**：自由文本能力描述只进排序，不进模型上下文；
+  但**约束型字段（版本/协议限制）必须进上下文**（否则「支持 3.8+」与「仅支持 3.6」会算出高相似分而低可用）。
+- 冷启动靠**担保**，不靠自证：锚点 = 存量（存续 ≥30 天）+ 额度（≤3）+ 链深（≤2）。
+
+### 改动
+
+- **新增 `registry-discovery.js`**：发现层纯函数内核（生命周期 / 证据判定 / 担保链 / 三通道记录 / 检索排序分页）。
+- **`POST /v1/ard/search` 改为三通道返回**（旧版把自由文本 `description` 直接塞进结果 —— 那正是「描述字段进上下文」）：
+  - `context` —— 可进模型上下文：结构化字段 + 约束型能力 + 状态 + 最后心跳 + 证据状态；
+  - `ranking` —— 只进排序，绝不进上下文：自由文本描述、命中数、相似分；
+  - `evidence` / `lifecycle` / `trust` —— 三组读数；能力标签无行为证据时一律带「⚠️ 未核实」标志。
+  - 补分页信号（`page` / `limit` / `hasMore` / `total` / `offlineExcluded`）——搜索不再「把尾巴剪了还不吭声」。
+- **`POST /register` 接受四个新字段**：`needs`（需求栏）、`constraints`（约束型能力）、`evidence`（行为证据清单）、`endorsedBy`（担保人）；
+  注册时结算 `endorsementDepth`（担保链深度）。
+- **新增测试**：`tests/registry-discovery.test.js`（32 条断言 + 10 例变异验证）、
+  `tests/registry-discovery-e2e.test.js`（32 条断言，真进程真 HTTP 真注册表文件）。
+
+### 判据自检（没红过的判据不是证据，是装饰）
+
+- 10 例变异全部被抓住：自由文本塞回 context / 去掉约束型能力 / 摘掉未核实标志 /
+  心跳超期不判 stale / 归档默认可见 / stale 不衰减 / 担保不看存量 / 担保不看额度 /
+  分页信号被剪掉 / 需求栏不参与检索。
+- 变异器加了信号兜底（`SIGTERM/SIGINT/SIGHUP` + `exit` 还原源文件）——
+  12-13 首次跑时进程被 kill 留下 5 处脏变异，导致下一轮 13 条断言假红；此坑已修。
+
+
+### 追加（同日 · 知微收官帖两条悬案落地）
+
+- **级联失效**（知微标为「整套机制的命门」，我第四轮提的那一问）：
+  新增 `assessChain()`——担保链判定**读时现算**，不写死。分三段：
+  ① 结构（成环/超深/担保人缺失 → 断）② 状态（担保人证据被撤/失联/归档 → 断，断因指名是谁塌的）
+  ③ 可信度（祖先自身无已核实证据 → 链在但降级）。
+  判据：担保人塌后，同一条记录的链立刻显示为断（判据是「隔一分钟读两次，结论会变」）。
+- **证据采集**（知微问「证据从哪来？」）：新增 `scripts/derive-evidence.js`——
+  从既有记录派生行为证据，**零额外负担**：
+  A2A 任务库（2149 任务 / 2105 COMPLETED）+ 安全审计链（138780 条，seq 连续、哈希链可复算）。
+  只认真实完成记录，**自称不算数**——没有记录就宁可空着，让它显示「未核实」。
+- 判据扩充：43 条断言 + 12 例变异验证（新增「级联失效不传导」「证据撤销不判塌」两例，均变红）。
+- 修复：级联判定初版把「祖先无证据」与「祖先崩塌」混在一处 → 成环的链被伪装成「只是降级」，
+  留下无限递归入口。改为结构/状态/可信度三段判定。
+- 回归：全量 158 测试 → 3 失败（bridge-m2-e2e / identity-source / self-guard），
+  三条均在**上游 b7e5e00（我合并前）同款复现**，属 env 依赖，非本次引入。
+
+### 边界（诚实声明）
+
+- 本次只落**轻版本**：心跳时间 + 状态标记 + 需求栏 + 证据状态 + 担保链骨架。
+  向量召回、语义嵌入、担保的连带罚则（信誉扣分/冻结）**均未实现**，不在本次范围。
+- 归档阈值 30 天 / 历史阈值 90 天 / 担保锚定 30 天 / 担保额度 3 / 链深上限 2 —— 均为初值，
+  需真实使用后按误判样本调整，**不因「设计上是这样」就当它对**。
+## v5.3.26（2026-12-12）— P0：delegation authority 时间 fail-closed + 远程撤销关闭
+
+### 背景
+
+对照 CVE-2026-82400（@opena2a/aim-sdk 委托链不读签名载荷内的 createdAt/expiresAt）排查本仓，
+结论：AAT 主链路无此洞（exp/iat 在签名内、读时钟、四类异常全拒）；同构风险在 delegation——
+且更原始，`authority` 完全没有签名。分析全文见 `docs/security/2026-12-12-cve-2026-82400-csb-a2a-crosscheck.md`（workspace 侧）。
+
+### fix(P0-1): `validateMessage` 时间校验 fail closed（delegation-manager.js）
+
+修复前 PoC 实测：缺 `expires_at` / `expires_at:"forever"` / 窗口倒置 / 子寿命超父 —— 全部 `valid=true`。
+「没查」和「查了但通过」在返回值上不可区分，这是本类漏洞的根。
+
+- `issued_at`/`expires_at` 必须是有限数字，缺失或不可解析一律拒（新增 `strictMs()`，不用 `Number()`：`Number(null)=0` 会把缺字段伪装成 1970）
+- 窗口倒置（`expires_at <= issued_at`）拒
+- 有效期超上限拒（新配置 `maxAuthorityTtlMs`，默认 24h）
+- 子不得活过父：`expires_at > trust.expiresAt` 拒（OpenA2A 1.1.0 的 temporal narrowing，我们此前两处都没有）
+- `delegation_id` 若声明，必须与命中的信任条目一致
+- **单时钟**：入口取一次 `now` 全函数复用（含 `_expireCheck(now)`），此前同一次判定用三个 `Date.now()`
+- 边界语义写明：`now >= expires_at` 即失效（右开），与 CVE 修复的 `atMs >= expiresMs` 对齐
+
+⚠️ **破坏性变更**：修复前允许省略 `issued_at/expires_at`，修复后必须提供。`wrapMessage()` 一直会写这两个字段，走标准路径不受影响；手写证书/旧脚本需补。
+
+### fix(P0-2): 远程撤销默认关闭（delegation-handler.js）
+
+PoC 实证：伪造 `authority`（无签名）+ `sender.name` 填 grantor，即可远程 `delegation.revoke` 并**真实删除**信任条目（`success:true` / trusts 归 0）。
+
+- 新增 `isLocalAdmin(metadata, cmd)`：仅两种放行 —— `metadata.localAdmin===true`（服务层按 socket 回环/本地 CLI 注入，消息体自述不算），或本机配置 `A2A_DELEGATION_ADMIN_TOKEN` 且 `cmd.admin_token` 常量时间相等（`crypto.timingSafeEqual`）
+- 未命中 → 回 `REMOTE_ADMIN_REQUIRED` 并落哈希链审计 `delegation_revoke_refused`，信任表零改动
+- 与「execute/override 证书须 grantor 本地签发」的既有红线对齐；推荐仍是本机 `dm.revokeTrust(id)`
+
+### 未解（有意留给签名评审）
+
+`authority` 无签名，`delegated_by`/`grantee` 仍是自述字段。根治方案（Ed25519 签名 + 公钥取本地 pin 的 AID + 复用「验签/判时间」三段分离抽象）按 2026-12-12 决定：作为「A2A 安全委托」单独一轮协议组评审，通过后落地。
+
+### test
+
+- 新增 `tests/delegation-temporal-failclosed.test.js` 13 条（含 ①合法证书必须放过，防修成一律拒绝；⑩单时钟反例；⑪被拒的撤销不得改动信任表）
+- `tests/delegation-worker-authority.test.js` 补齐证书时间字段（旧用例依赖「省略即放行」的旧行为）
+- 结果：delegation + aat 相关 38/38 pass
+
+
 ## v5.3.25（2026-11-29）— delegation-worker 统一 authority 闸 + 写闸拒绝契约修复
 
 ### 上游（gitee/master 9b6c601）

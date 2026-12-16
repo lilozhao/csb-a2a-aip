@@ -13,6 +13,12 @@ const config = require('./config/loader');
  * 版本: 5.0.1 (A2A v0.6 + 分层提示词 v1) | 2026-07-24
  */
 
+// csb-core 依赖契约（§9 · 2026-12-16 接线）：启动即声明版本，不匹配就抛错 —— 不许静默降级。
+// 写法只认 "0.1"（主次相同）或 "0.1.0"（逐字相同）；没传版本同样抛错。
+const csbCore = require('./vendor/csb-core');
+const _coreCompat = csbCore.assertCompat('0.1', { who: 'csb-a2a-aip' });
+console.log(`[A2A] ✅ csb-core ${_coreCompat.actual} 兼容通过（expected ${_coreCompat.expected} · match ${_coreCompat.match}）`);
+
 const express = require('express');
 const http = require('http');
 const https = require('https');
@@ -63,6 +69,7 @@ try { knownAgents = JSON.parse(fs.readFileSync(path.join(__dirname, 'known-agent
 // [明澈 P2「身份不许有默认值」· 2026-10-02] 身份名与文件统一走 a2a-identity（A2A_AGENT_NAME 优先，
 //   CDP_NAME 兼容回退，缺失/不一致均拒绝启动）。identity 文件的其余字段照旧使用。
 const { resolveIdentity } = require('./a2a-identity');
+const heartbeatSig = require('./a2a-heartbeat-sig');
 let resolved;
 try {
   resolved = resolveIdentity();
@@ -140,6 +147,15 @@ async function registerToRegistry() {
       throw new Error('[registerToRegistry] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
     const extras = aipIntegration ? (aipIntegration.getAdapter()?.getRegistrationExtras() || {}) : {};
+    // 注册即登记公钥（心跳验签用）。拿不到私钥就传 undefined，
+    // 由注册表保留原值/置 null —— 不编造公钥。
+    let publicKey;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (self.ok) publicKey = heartbeatSig.publicJwkFromPrivate(self.privateKey);
+    } catch (e) {
+      console.warn('[A2A] ⚠️ 注册时取公钥失败（心跳验签将不可用）:', e.message);
+    }
     const body = JSON.stringify({
       name: identity.name,
       host: publicHost,
@@ -151,6 +167,7 @@ async function registerToRegistry() {
       skills: identity.skills || [],
       capabilities: identity.capabilities || { chat: true, vision: true, voice: true, selfie: true },
       memory_topics: identity.memory_topics || [],
+      ...(publicKey ? { publicKey } : {}),
       ...extras,
     });
     const url = new URL(REGISTRY_URL);
@@ -189,7 +206,26 @@ async function sendHeartbeat() {
     if (!publicHost) {
       throw new Error('[sendHeartbeat] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
     }
-    const body = JSON.stringify({ name: identity.name, host: publicHost, port: parseInt(port) });
+    const portNum = parseInt(port);
+
+    // 心跳签名（六步 conformance ⑤）：让注册表能证明「是他本人报的到」。
+    // 拿不到私钥时**不降级成裸心跳**——降级等于把自己锁死在不及格状态，
+    // 而且会在灰度 enforce 后被踢下线却看不出原因。宁可发不出去并报错。
+    let sigFields;
+    try {
+      const self = require('./a2a-aat').getSelf();
+      if (!self.ok) throw new Error(self.reason);
+      // CST-01：一律 +08:00，不用 toISOString（那会日切到 UTC）
+      const ts = require('./lib/a2a-cst').cstIso();
+      const payload = { name: identity.name, ts, host: publicHost, port: portNum };
+      const s = heartbeatSig.signHeartbeat(payload, self.privateKey);
+      sigFields = { ts, ...s };
+    } catch (e) {
+      console.error('[A2A] ⛔ 心跳签名失败，本次不发送（不降级为无签名）:', e.message);
+      return;
+    }
+
+    const body = JSON.stringify({ name: identity.name, host: publicHost, port: portNum, ...sigFields });
     const url = new URL(REGISTRY_URL);
     return new Promise((resolve, reject) => {
       const req = (url.protocol === 'https:' ? https : http).request(url.origin + '/heartbeat', {
@@ -199,7 +235,25 @@ async function sendHeartbeat() {
         let data = '';
         res.setEncoding('utf8');   // [10-25] 逐 chunk 解码会把跨界多字节字符切成 U+FFFD
         res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve(data));
+        res.on('end', () => {
+          // 自愈：注册表说「没登记我的公钥」时补注册。
+          //
+          // 为什么必须在这里补，而不是等 verifyRegistration()：
+          //   后者只检查「名字在不在名录」。下面这条时序会让它永远看不出问题 ——
+          //     ① Agent 先升级并注册到**旧**注册表 → publicKey 被丢弃（旧代码不认这个字段）
+          //     ② 注册表随后升级 → 名录里仍然有这个名字 → verifyRegistration() 返回 true
+          //     ③ 于是永远不会补注册 → 公钥永远缺失 → 切 enforce 时整批 401 掉线
+          //   这是「沉默失败」的典型形状：每一步看起来都正常。
+          try {
+            const j = JSON.parse(data);
+            if (j && j.sigCode === 'bad_public_key' && shouldRetryRegister()) {
+              console.warn('[A2A] 🔑 注册表未登记本机公钥 → 补注册（携带 publicKey）');
+              registerToRegistry().catch((e) =>
+                console.error(`[A2A] ⚠️ 补注册失败: ${e.message || e}`));
+            }
+          } catch { /* 非 JSON 或旧注册表：忽略 */ }
+          resolve(data);
+        });
       });
       req.on('error', (e) => {
         console.error(`[A2A] ⚠️ 心跳失败 (${REGISTRY_URL}):`, e.message);
@@ -725,6 +779,15 @@ if (securityAdapter.source === 'csb-security' && handshakeAIDPath && handshakeKe
       onSession: (session) => trustBridge.registerHandshakeSession(session),
     }));
     console.log(`[A2A] ✅ 对等握手端点已启用: /a2a/handshake (${calleeAID.agent_id})`);
+    // [2026-12-13 · 若琢] 上游的洞：security-adapter 导出了 markHandshakeMounted /
+    //   markAnomalyEnabled，但**全代码库没有任何地方调用** → /health 的 checks.security
+    //   永远拿不到 handshakeMounted=true，于是即使握手端点确实挂上了，
+    //   /health 也永远报「csb-security（握手未挂载）」并自 degraded。
+    //   「能力在但监控看不见」和「能力不在」长得一样 —— 这正是 F-09 想解决的那类事。
+    //   这里只是**如实记录已挂载**，不改握手行为。
+    try {
+      if (typeof securityAdapter.markHandshakeMounted === 'function') securityAdapter.markHandshakeMounted(true);
+    } catch (e) { /* 记不上就记不上，不影响握手 */ }
     console.log(`[A2A]    allowedScopes: [${allowedScopes.join(', ')}]`);
     // 2026-12-04: 挂载成功后必须回报运行态 —— 否则 /health 的 checks.security.ok
     //   永远为 false（_runtime.handshakeMounted 从未被置位），/health 会一直挂一条
@@ -1210,7 +1273,16 @@ app.get('/health', (req, res) => {
   //   现在把三项补进来，并且每项都给出可机械核对的字段（不是散文）。
   // ══════════════════════════════════════════════════════════════════
   const e2eCheck = (() => {
-    try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
+    try {
+      const st = e2eManager.getStats();
+      // [2026-12-13 · 若琢] 字段名错配：getStats() 返回的是 **status**（三态），
+      //   上游自己的注释也写着「新代码一律读 status，不要读 enabled」——
+      //   但这里的判据读的是 e2eCheck.state ⇒ 永远是 undefined ⇒
+      //   /health 永远报「E2E unknown」，无论配没配主密钥都看不出区别。
+      //   这正是「读数失真」：它把「没配密钥」和「配了但出站未加密」压成同一句 unknown。
+      //   这里改成读 status（并保留 state 兜底，兼容旧实现）。
+      return { ...st, state: st.status || st.state || 'unknown' };
+    } catch (e) { return { status: 'unknown', state: 'unknown', reason: e.message }; }
   })();
   // 2026-12-04: 字段名错配 —— csb-security 的 getStats() 返回 `status`（enabled/degraded/disabled），
   //   这里读的是 `state` ⇒ 恒为 undefined ⇒ /health 永远显示「E2E unknown」。

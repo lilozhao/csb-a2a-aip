@@ -148,3 +148,9 @@ llm.*.json
 agent.json
 llm.*.json
 .local-patches/
+
+# dogfood 期备份（csb-core 接入，2026-12-08，勿提交）
+lib/a2a-cst.js.bak-*
+
+# 管理令牌（本地部署兜底，勿提交）
+data/security/registry-admin-token

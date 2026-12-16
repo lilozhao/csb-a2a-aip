@@ -19,7 +19,7 @@
  *   A2A_SELF_GUARD_ALLOW_LOCAL=true|false  默认 false；true 时放行 R3（仅按显式身份判自环）
  *   A2A_SELF_GUARD_RESPONSE=<text>         拒绝时返回的文本，默认 SELF_MESSAGE_IGNORED
  *
- * 版本: 1.0.0 | 2026-09-11
+ * 版本: 1.1.0 | 2026-09-11 · 2026-12-08 R2 矛盾豁免（恺事故：localhost 声称+外部来源→放行带注）
  */
 
 'use strict';
@@ -154,9 +154,26 @@ function isSelfCall(opts = {}) {
   const ep = parseEndpoint(url);
   if (ep && ep.host) {
     const hostIsLocal = locals.has(ep.host);
+    const hostIsLoopback = ep.host === '127.0.0.1' || ep.host === 'localhost';
     const portIsSelf = !ownPort || !ep.port || Number(ep.port) === Number(ownPort);
     // host 为自己身份里的名字（如 hostname）也算
     const hostIsSelfHost = identity.host && normalizeIp(identity.host) === ep.host;
+
+    // R2 矛盾豁免（2026-12-08，恺事故）：sender_url 声称回环地址，但请求真实来自
+    // 外部 IP → 这不是自环，是对端 client 的 fallback 写法（getLocalSender 缺
+    // a2a_url 时报 http://localhost:<port>）误撞本端口。只比 host+port 不看来源
+    // 会把一切未配 a2a_url 的对端静默吞掉（发送侧只见 COMPLETED）。
+    const remote = normalizeIp(opts.remoteAddr);
+    const fwd = normalizeIp(String(opts.forwardedFor || '').split(',')[0]);
+    const isExt = (ip) => ip && ip !== '127.0.0.1' && ip !== 'localhost' && !locals.has(ip);
+    if (hostIsLoopback && portIsSelf && (isExt(remote) || isExt(fwd))) {
+      return {
+        self: false,
+        reason: null,
+        detail: { senderUrl: url, remoteAddr: remote || fwd || null, rule: 'R2', contradiction_passed: true },
+      };
+    }
+
     if ((hostIsLocal || hostIsSelfHost) && portIsSelf) {
       return {
         self: true,
