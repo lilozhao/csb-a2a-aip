@@ -67,7 +67,7 @@ function startRegistry(dataDir, env) {
     let out = '';
     proc.stdout.on('data', d => { out += d.toString(); });
     proc.stderr.on('data', d => { out += d.toString(); });
-    const deadline = Date.now() + 12000;
+    const deadline = Date.now() + 60000; /* 慢盘冷启动放宽（2026-12-17 若琢可移植性修） */
     const poll = () => {
       http.get({ host: '127.0.0.1', port: PORT, path: '/health' }, res => {
         res.resume();

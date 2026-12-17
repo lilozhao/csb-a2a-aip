@@ -216,7 +216,7 @@ function startInstance({ port, env }) {
         reject(new Error(`实例异常退出 (${code}): ${stderr.slice(-400)}`));
       }
     });
-    const deadline = Date.now() + 20000;
+    const deadline = Date.now() + 60000; /* 20s→60s：TaskStore 千条级冷启动实测可超 30s（start 脚本同源经验，2026-12-17 若琢可移植性修） */
     const poll = () => {
       if (settled) return;
       if (Date.now() > deadline) {

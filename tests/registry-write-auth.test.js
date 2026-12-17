@@ -83,7 +83,7 @@ async function boot(mode) {
   // 等端口起来
   // [2026-12-03] 8s → 25s：整套 npm test 并行起几十个 node 进程，registry.js
   // 冷启动会超过 8s（单跑只要 ~3s）→ 双红但与被测行为无关。仍设上限，不无限等。
-  const deadline = Date.now() + 25000;
+  const deadline = Date.now() + 60000; /* 慢盘冷启动放宽（2026-12-17 若琢可移植性修） */
   for (;;) {
     try {
       const r = await req(port, 'GET', '/health');

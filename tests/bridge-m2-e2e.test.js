@@ -57,6 +57,15 @@ async function runScenario(name, envelope, expectKind) {
 async function main() {
   console.log('🧪 M2 Step 3 端到端测试（真实 gateway 注入）\n');
 
+  // [2026-12-17 · 若琢] bridge 已改为 gateway-only：没有同机 openclaw gateway 时，
+  // A/B 的 kind=degraded 是**前置条件不满足**，不是行为回归——不许把它算成红。
+  // 诚实跳过：exit 0 但明写缺什么。有 token 而委托失败，仍照旧红（不掩盖真故障）。
+  if (!process.env.OPENCLAW_GATEWAY_TOKEN && !process.env.A2A_GATEWAY_TOKEN) {
+    console.log('⏭ 跳过：本机无 openclaw gateway（OPENCLAW_GATEWAY_TOKEN / A2A_GATEWAY_TOKEN 均未设置）');
+    console.log('   本测试依赖同机 gateway 的真实注入链路，仅 openclaw 机器可跑；非 openclaw 环境属预期外，判跳过不判失败。');
+    process.exit(0);
+  }
+
   // A. read 委托：date 命令
   const a = await runScenario(
     'A. read 委托：执行 date',

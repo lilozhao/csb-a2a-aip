@@ -81,7 +81,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
   // 等端口起来
   let up = false;
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 200; i++) {
     try { await req('GET', '/agents'); up = true; break; } catch { await sleep(120); }
   }
   if (!up) {

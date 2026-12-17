@@ -15,6 +15,13 @@ const { isSelfCall, loadConfig, REASON, _resetLocalAddresses } = guard;
 const SELF = { name: '若兰', port: 3100 };
 const ENV_SAVE = { ...process.env };
 
+// 可移植性（2026-12-17 · 若琢）：原用例把 172.28.0.214（若兰容器的本机 IP）当「本机」写死，
+// 只在她的机器上成立——isSelfCall 的 locals 来自 os.networkInterfaces()+A2A_HOST。
+// 改用文档保留段（TEST-NET-3）作哨兵地址，经 A2A_HOST 注入后重置缓存，任意机器同结果。
+const SELF_HOST = '203.0.113.9';
+process.env.A2A_HOST = SELF_HOST;
+_resetLocalAddresses();
+
 let passed = 0, failed = 0;
 function test(name, fn) {
   try { fn(); passed++; console.log(`  ✅ ${name}`); }
@@ -91,8 +98,8 @@ test('真回环自测（localhost 声称 + 127.0.0.1 来源）→ 仍拦 R2', ()
   assert.strictEqual(r.reason, REASON.SENDER_URL);
 });
 
-test('外部声称本机 IP（172.28.0.214:3100）+ 外部来源 → 仍拦（只有回环声称享豁免）', () => {
-  const r = isSelfCall({ sender: { name: 'someone' }, senderUrl: 'http://172.28.0.214:3100', identity: SELF, remoteAddr: '172.28.0.13' });
+test('外部声称本机 IP（SELF_HOST:3100）+ 外部来源 → 仍拦（只有回环声称享豁免）', () => {
+  const r = isSelfCall({ sender: { name: 'someone' }, senderUrl: `http://${SELF_HOST}:3100`, identity: SELF, remoteAddr: '172.28.0.13' });
   assert.strictEqual(r.self, true);
   assert.strictEqual(r.reason, REASON.SENDER_URL);
 });

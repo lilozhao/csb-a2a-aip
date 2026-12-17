@@ -90,7 +90,7 @@ function startInstance({ port, env }) {
     });
 
     let settled = false;
-    const deadline = Date.now() + 15000;
+    const deadline = Date.now() + 60000; /* 慢盘冷启动放宽（2026-12-17 若琢可移植性修，同 health-disclosure） */
     const poll = () => {
       if (settled) return;
       if (Date.now() > deadline) {

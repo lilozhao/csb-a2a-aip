@@ -73,6 +73,9 @@ function req(method, p, body) {
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const daysAgo = (n) => new Date(Date.now() - n * 86400000).toISOString();
+// ⑨b 时钟炸弹拆除（2026-12-17 · 若琢）：种子与断言必须引用**同一个**冻结值。
+// 原写法两处各调 daysAgo(200)，差值=测试自身耗时——并发负载下 >5s 容差必炸（单跑侥幸过）。
+const ARCHIVE_FIRST_SEEN = daysAgo(200);
 const now = () => new Date().toISOString();
 
 function agent(name, extra = {}) {
@@ -105,7 +108,7 @@ const SEED = {
     agent('归档者', { registeredAt: daysAgo(200), firstSeenAt: daysAgo(200) }),
   ],
   archive: [
-    { ...agent('归档者', { firstSeenAt: daysAgo(200) }), archivedAt: now(), staleSince: now(), lastHeartbeat: daysAgo(1) },
+    { ...agent('归档者', { firstSeenAt: ARCHIVE_FIRST_SEEN }), archivedAt: now(), staleSince: now(), lastHeartbeat: daysAgo(1) },
   ],
   thesaurus: {}, topic_freq: {}, updatedAt: now(),
 };
@@ -131,7 +134,7 @@ function start() {
 }
 
 async function waitUp() {
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 200; i++) { /* 24s 窗口：慢盘/负载下冷启动可超 10s（2026-12-17 若琢可移植性修） */
     try { const r = await req('GET', '/health'); if (r.status === 200) return true; } catch { /* 还没起 */ }
     await sleep(120);
   }
@@ -204,7 +207,7 @@ async function waitUp() {
   const revived = (disk.agents || []).find(a => a.name === '归档者');
   check('⑨a 复活后回到在线表', !!revived, JSON.stringify((disk.agents || []).map(a => a.name)));
   check('⑨b firstSeenAt 保留原值（存续不重置）',
-    !!revived && Math.abs(new Date(revived.firstSeenAt).getTime() - new Date(daysAgo(200)).getTime()) < 5000,
+    !!revived && Math.abs(new Date(revived.firstSeenAt).getTime() - new Date(ARCHIVE_FIRST_SEEN).getTime()) < 5000,
     revived && revived.firstSeenAt);
   check('⑨c 归档表里已移除', !(disk.archive || []).some(a => a && a.name === '归档者'), JSON.stringify((disk.archive || []).map(a => a.name)));
 

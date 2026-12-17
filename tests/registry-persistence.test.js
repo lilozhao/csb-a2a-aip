@@ -92,7 +92,7 @@ const onDisk = (name) => {
   child.stderr.on('data', d => boot += d);
 
   let up = false;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 200; i++) {
     try { await req('GET', '/agents'); up = true; break; } catch { await sleep(120); }
   }
   if (!up) { console.error('❌ 起不来:\n' + boot.slice(-900)); child.kill('SIGKILL'); process.exit(1); }
