@@ -207,6 +207,9 @@ function createAnomalyDetector(options = {}) {
     }
   });
   console.log('[SECURITY] 🛡️ 异常检测已启用（规则: rapid_failures / many_agents_single_ip / rapid_aid_registration / rapid_key_rotation / audit_tamper）');
+  // [2026-12-13 · 若琢] 同 F-09 的洞：异常检测确实启用了，但没人告诉运行时状态
+  //   → /health 看不到 anomalyEnabled。**能力在但监控看不见** = 能力像不在。
+  try { markAnomalyEnabled(true); } catch (e) { /* 记不上不阻塞 */ }
   return detector;
 }
 

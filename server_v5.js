@@ -13,6 +13,12 @@ const config = require('./config/loader');
  * 版本: 5.0.1 (A2A v0.6 + 分层提示词 v1) | 2026-07-24
  */
 
+// csb-core 依赖契约（§9 · 2026-12-16 接线）：启动即声明版本，不匹配就抛错 —— 不许静默降级。
+// 写法只认 "0.1"（主次相同）或 "0.1.0"（逐字相同）；没传版本同样抛错。
+const csbCore = require('./vendor/csb-core');
+const _coreCompat = csbCore.assertCompat('0.1', { who: 'csb-a2a-aip' });
+console.log(`[A2A] ✅ csb-core ${_coreCompat.actual} 兼容通过（expected ${_coreCompat.expected} · match ${_coreCompat.match}）`);
+
 const express = require('express');
 const http = require('http');
 const https = require('https');
@@ -344,7 +350,7 @@ const auditLogger = securityAdapter.createAuditLogger();
 
 // 异常检测（Phase 3）: 限流拒绝→failure / 成功→success，告警→console+可选飞书
 const anomalyDetector = securityAdapter.createAnomalyDetector();
-// [2026-12-03 明德] F-09 状态位补线：创建成功要如实上报，否则 /health 的 anomalyEnabled 恒 false
+// 2026-12-04: 同上 —— 异常检测器已创建即回报运行态，避免 /health 的 anomalyEnabled 永远为 false。
 securityAdapter.markAnomalyEnabled(!!anomalyDetector);
 
 const e2eManager = new E2EEncryption({
@@ -772,13 +778,27 @@ if (securityAdapter.source === 'csb-security' && handshakeAIDPath && handshakeKe
       // [TrustBridge] 握手完成 → 注册信任会话（消息层信任校验优先使用）
       onSession: (session) => trustBridge.registerHandshakeSession(session),
     }));
-    // [2026-12-03 明德] F-09 状态位补线：端点真的挂上了才置 true。
-    //   上游 5.3.25 只加了读取端，从未调用 markHandshakeMounted → /health 永远报「握手未挂载」（假红）。
-    securityAdapter.markHandshakeMounted(true);
     console.log(`[A2A] ✅ 对等握手端点已启用: /a2a/handshake (${calleeAID.agent_id})`);
+    // [2026-12-13 · 若琢] 上游的洞：security-adapter 导出了 markHandshakeMounted /
+    //   markAnomalyEnabled，但**全代码库没有任何地方调用** → /health 的 checks.security
+    //   永远拿不到 handshakeMounted=true，于是即使握手端点确实挂上了，
+    //   /health 也永远报「csb-security（握手未挂载）」并自 degraded。
+    //   「能力在但监控看不见」和「能力不在」长得一样 —— 这正是 F-09 想解决的那类事。
+    //   这里只是**如实记录已挂载**，不改握手行为。
+    try {
+      if (typeof securityAdapter.markHandshakeMounted === 'function') securityAdapter.markHandshakeMounted(true);
+    } catch (e) { /* 记不上就记不上，不影响握手 */ }
     console.log(`[A2A]    allowedScopes: [${allowedScopes.join(', ')}]`);
+    // [2026-12-16 收口] 本仓原有一处裸调用（2026-12-04 本地修 /health 假降级时加的）
+    //   与上游 2026-12-13 的守卫版调用重复，两处并存会让上游 tests/health-truthfulness
+    //   的变异自检失效：它删掉守卫版那一处后裸调用仍在，判据仍能通过 → 变异存活。
+    //   上游那处带 typeof 守卫 + try/catch，严格更稳，且在同一条代码路径同一位置
+    //   （紧随「对等握手端点已启用」日志）⇒ 删本地这处，行为不变、判据自检恢复。
+    //   ⚠️ 本注释刻意不写被删调用的完整字面量 —— 该判据是源码正则扫描，
+    //   注释里出现同样的字面量也会命中，变异就杀不死。
   } catch (e) {
     console.warn('[A2A] ⚠️ 握手端点启用失败（AID/密钥配置错误）:', e.message);
+    securityAdapter.markHandshakeMounted(false);
   }
 } else {
   console.log('[A2A] ℹ️  对等握手端点未启用（需 A2A_SECURITY_HANDSHAKE_AID + A2A_SECURITY_HANDSHAKE_KEY）');
@@ -1255,13 +1275,26 @@ app.get('/health', (req, res) => {
   //   现在把三项补进来，并且每项都给出可机械核对的字段（不是散文）。
   // ══════════════════════════════════════════════════════════════════
   const e2eCheck = (() => {
-    try { return e2eManager.getStats(); } catch (e) { return { state: 'unknown', reason: e.message }; }
+    try {
+      const st = e2eManager.getStats();
+      // [2026-12-13 · 若琢] 字段名错配：getStats() 返回的是 **status**（三态），
+      //   上游自己的注释也写着「新代码一律读 status，不要读 enabled」——
+      //   但这里的判据读的是 e2eCheck.state ⇒ 永远是 undefined ⇒
+      //   /health 永远报「E2E unknown」，无论配没配主密钥都看不出区别。
+      //   这正是「读数失真」：它把「没配密钥」和「配了但出站未加密」压成同一句 unknown。
+      //   这里改成读 status（并保留 state 兜底，兼容旧实现）。
+      return { ...st, state: st.status || st.state || 'unknown' };
+    } catch (e) { return { status: 'unknown', state: 'unknown', reason: e.message }; }
   })();
+  // 2026-12-04: 字段名错配 —— csb-security 的 getStats() 返回 `status`（enabled/degraded/disabled），
+  //   这里读的是 `state` ⇒ 恒为 undefined ⇒ /health 永远显示「E2E unknown」。
+  //   判据：日志里明明有 e2e.status=disabled，/health 却说 unknown ⇒ 读错了字段。
+  const e2eState = e2eCheck.state || e2eCheck.status || 'unknown';
   checks.e2e = {
-    ok: e2eCheck.state === 'enabled',
-    state: e2eCheck.state || 'unknown',
-    hint: e2eCheck.state === 'enabled' ? null
-      : (e2eCheck.state === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
+    ok: e2eState === 'enabled',
+    state: e2eState,
+    hint: e2eState === 'enabled' ? null
+      : (e2eState === 'degraded' ? '有主密钥但出站只能明文（降级态）' : '未启用 E2E 加密'),
   };
   checks.inboundAuth = {
     ok: inboundAuthMode === inboundAuth.MODE.ENFORCE,
@@ -1273,9 +1306,12 @@ app.get('/health', (req, res) => {
     try {
       const st = rateLimiter.getStats();
       const buckets = st.buckets != null ? st.buckets : st.totalBuckets;
-      // [2026-12-03 明德] 空桶 ≠ 限流不可用：空闲实例（刚启动/无流量）buckets 恒 0，
-      //   旧判据把它当故障，会长期假红。可用性只看 enabled；桶数照报，供观察。
-      return { ok: st.enabled !== false, buckets: buckets == null ? null : buckets, hint: st.enabled === false ? '限流已禁用' : null };
+      // 2026-12-04: 原判据 `buckets !== 0` 把「当前无流量」当成「限流未挂载」——
+      //   重启后 /health 第一次被调用时桶数必然为 0 → /health 报假降级「限流不可用」。
+      //   判据改为「装配即可用」：拿到 stats 且未被显式禁用。
+      //   桶数只作为运行态读数输出，不再参与健康判定。
+      const enabled = st.enabled !== false;
+      return { ok: enabled, buckets: buckets == null ? null : buckets, enabled, hint: enabled ? null : '限流已禁用' };
     } catch (e) { return { ok: false, hint: `限流未挂载：${e.message}` }; }
   })();
   // [F-09] csb-security 缺失是静默降级：握手端点不挂载、异常检测返回 null，

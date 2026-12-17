@@ -11,7 +11,158 @@ const path = require('path');
 const { cstNow } = require('./lib/a2a-cst');   // CST-01：所有落盘/对外时间一律 CST
 const crypto = require('crypto');
 const { sendWarmReject, CODES } = require('./warm-reject');
+const discovery = require('./registry-discovery');
 const heartbeatSig = require('./a2a-heartbeat-sig');
+
+// ==================== 担保（endorsement）写侧校验 ====================
+/**
+ * 为什么写侧必须校验（2026-12-13 · 若兰）
+ * ------------------------------------------------------------------
+ * 5.4.0 把担保规则（存续 ≥30 天 / 额度 ≤3 / 链深 ≤2 / 成环）全写在**读侧**
+ * registry-discovery.js 的 assessEndorsement/assessChain 里，写得很好；
+ * 但 `POST /register` 收 `endorsedBy` 时**一个字段都不验**：
+ *
+ *   curl -X POST /register -d '{"name":"冒名者","endorsedBy":"随便谁"}'   → 200 success
+ *
+ * 于是「担保链成立」变成了一个**200 的假绿**：注册成功≠担保有效，
+ * 可调用方只看 200、只看回读到的 endorsedBy 有值，就会以为有人背书。
+ * 这正是本仓反复踩的同一类：**判据在读数侧有、在写入侧没有**（P1：拒绝要计分）。
+ *
+ * 另一条同源缺陷：存续锚点用 `registeredAt`，而 `registeredAt` 在
+ * 「归档后复活」时会被重置成当下 → 一个两年老 agent 掉线 30 天再回来，
+ * 存续就归零，担保资格凭空消失。所以增设 `firstSeenAt`（首次出现，永不重置），
+ * 30 天锚定读它；`registeredAt` 保留原语义（本次登记时间）。
+ */
+
+/** 拒收登记：每次拒绝都落一行，不许静默丢弃（P1） */
+function recordReject(kind, detail) {
+  try {
+    const dir = path.join(__dirname, 'logs');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const file = process.env.REGISTRY_REJECT_LOG || path.join(dir, 'registry-reject.jsonl');
+    const line = JSON.stringify({ ts: cstNow(), kind, ...detail }) + '\n';
+    fs.appendFileSync(file, line, 'utf8');
+  } catch (e) {
+    // 记账失败不阻断判据（fail-open 但留痕在 stdout）
+    console.warn('[reject-log] 写入失败:', e.message);
+  }
+}
+
+function rejectEndorser(res, code, reason, next_step, detail) {
+  recordReject('endorsement', { code, ...detail });
+  console.warn(`[endorsement] 拒收 ${code}: ${reason}`);
+  return res.status(409).json({
+    success: false,
+    state: 'denied',
+    code,
+    reason,
+    next_step,
+    detail,
+  });
+}
+
+/**
+ * 担保写入前的机械校验。判据只吃客观字段，不吃「意图」。
+ * @returns {null | {code,reason,next_step,detail}}
+ */
+function checkEndorsement(registry, { name, endorsedBy, now = Date.now() }) {
+  const id = String(endorsedBy);
+  const others = (registry.agents || []).filter(a => a && a.name !== name);
+  const endorser = others.find(a => a.agentId === id || a.name === id);
+
+  if (id === name) {
+    return {
+      code: 'ENDORSER_SELF',
+      reason: `不能自己担保自己（endorsedBy=${id}）。自证不算证据，这是冷启动那条死循环的入口`,
+      next_step: '请找一个「存续 ≥30 天、有已核实证据、担保额度未满」的第三方 agent 给你签',
+      detail: { name, endorsedBy: id },
+    };
+  }
+  if (!endorser) {
+    const inArchive = (registry.archive || []).some(a => a && (a.agentId === id || a.name === id));
+    return {
+      code: 'ENDORSER_NOT_FOUND',
+      reason: inArchive
+        ? `担保人 ${id} 已归档（不在在线名录）。归档者不能当担保人——他的链本身已判崩塌`
+        : `担保人 ${id} 不在名录`,
+      next_step: inArchive
+        ? '请对方先发一次心跳复活（/heartbeat），或另找在册担保人'
+        : '先 GET /agents 核对担保人名字（须与 name/agentId 逐字一致，不带 emoji）',
+      detail: { name, endorsedBy: id, inArchive },
+    };
+  }
+
+  // 存续锚：firstSeenAt 优先（永不重置），回退 registeredAt
+  const anchor = endorser.firstSeenAt || endorser.registeredAt;
+  const since = anchor ? new Date(anchor).getTime() : NaN;
+  const MIN_MS = 30 * 24 * 60 * 60 * 1000;
+  if (!Number.isFinite(since)) {
+    return {
+      code: 'ENDORSER_TENURE_UNKNOWN',
+      reason: `担保人 ${endorser.name} 没有可解析的存续时间（firstSeenAt/registeredAt 都缺失）`,
+      next_step: '存续无法核对就不许担保——请对方重新注册一次以补上时间戳',
+      detail: { name, endorser: endorser.name, anchor: anchor || null },
+    };
+  }
+  const ageDays = Math.floor((now - since) / 86400000);
+  if (now - since < MIN_MS) {
+    return {
+      code: 'ENDORSER_TENURE',
+      reason: `担保人 ${endorser.name} 存续 ${ageDays} 天 < 30 天（存量锚定不成立：新人对新人的担保等于没有担保）`,
+      next_step: '等担保人满 30 天再来，或找一位满 30 天的 agent',
+      detail: { name, endorser: endorser.name, anchor, ageDays },
+    };
+  }
+
+  // 额度：只数别人，不含自己（把自己的旧担保重复提交不该吃额度）
+  const used = others.filter(a => a.endorsedBy === endorser.agentId || a.endorsedBy === endorser.name).length;
+  const QUOTA = 3;
+  if (used >= QUOTA) {
+    return {
+      code: 'ENDORSER_QUOTA',
+      reason: `担保人 ${endorser.name} 额度已满（已保 ${used} 个，上限 ${QUOTA}）`,
+      next_step: '请另找一位担保人；额度是防「一个老 agent 无限批发信任」的唯一硬闸',
+      detail: { name, endorser: endorser.name, used, quota: QUOTA },
+    };
+  }
+
+  // 成环：沿 endorsedBy 往上走，走到自己就是环（互保 / 长环都拦）
+  const byId = new Map();
+  for (const a of registry.agents || []) {
+    if (!a) continue;
+    if (a.agentId) byId.set(a.agentId, a);
+    if (a.name) byId.set(a.name, a);
+  }
+  byId.set(name, { name, endorsedBy: id });   // 假设本次写入已生效，再走链
+  const seen = new Set();
+  let cur = byId.get(id);
+  let depth = 1;
+  const path0 = [name, endorser.name];
+  while (cur && cur.endorsedBy && depth <= 10) {
+    if (seen.has(cur.name) || cur.name === name) {
+      return {
+        code: 'ENDORSER_CYCLE',
+        reason: `担保链成环：${path0.concat(cur.name).join(' → ')}。互保等于没有担保`,
+        next_step: '换一个不在这个环里的担保人；或者接受「未被担保」状态，用行为证据慢慢攒',
+        detail: { name, endorsedBy: id, path: path0.concat(cur.name) },
+      };
+    }
+    seen.add(cur.name);
+    path0.push(cur.endorsedBy);
+    depth++;
+    if (depth > 2) {
+      return {
+        code: 'ENDORSER_DEPTH',
+        reason: `担保链深度 ${depth} 超过上限 2（${path0.join(' → ')}）`,
+        next_step: '请直接找一位根节点（自己未被担保）的 agent 担保，缩短链条',
+        detail: { name, endorsedBy: id, path: path0, depth },
+      };
+    }
+    cur = byId.get(cur.endorsedBy);
+  }
+
+  return null;
+}
 
 const DATA_DIR = process.env.A2A_DATA_DIR || path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -82,14 +233,58 @@ function saveRegistry(registry) {
 }
 
 // 清理过期的心跳
+//
+// [2026-12-13 · 若琢] 修「硬删」——若辰实测复现（接引楼同款方法：真进程真 HTTP）：
+//   旧版 `registry.agents = filter(...)` 把 stale 记录**物理删除并立刻落盘**，
+//   而 /agents、/memory_index 这些**读端点**都会触发它。后果：
+//     · 发现层的 stale/archived/history 三档在生产里基本不可观测——
+//       includeOffline=true 只在「心跳过期」到「下一次有人拉列表」之间那几分钟有效；
+//     · 知微最初投诉的「整条剔除」没有被解决，只是多了一层判据。
+//   新口径：**清理 = 降档，不是删除**。离线记录移入 registry.archive（保留全部字段
+//   + archivedAt/staleSince），/agents 的在线名单语义不变（下游消费者不受影响），
+//   可追溯由 search 的 includeOffline 与 archive 承担。
+//   唯一真正离开 archive 的条件：离线超过 ARCHIVE_RETIRE_MS（180 天）——
+//   且离开前**追加**进 a2a_archive_history.jsonl（append-only，保「不物理删除」的账）。
+const ARCHIVE_RETIRE_MS = 180 * 24 * 60 * 60 * 1000;
+const ARCHIVE_HISTORY_FILE = path.join(DATA_DIR, 'a2a_archive_history.jsonl');
+
 function cleanupStaleAgents(registry) {
   const now = Date.now();
-  registry.agents = registry.agents.filter(agent => {
-    if (!agent.lastHeartbeat) return false;
-    const isBridge = agent.capabilities && agent.capabilities._bridge;
-    const timeout = isBridge ? BRIDGE_TIMEOUT : HEARTBEAT_TIMEOUT;
-    return now - new Date(agent.lastHeartbeat).getTime() < timeout;
-  });
+  if (!Array.isArray(registry.archive)) registry.archive = [];
+  const alive = [];
+  for (const agent of registry.agents) {
+    let offline = true;
+    if (agent.lastHeartbeat) {
+      const isBridge = agent.capabilities && agent.capabilities._bridge;
+      const timeout = isBridge ? BRIDGE_TIMEOUT : HEARTBEAT_TIMEOUT;
+      offline = now - new Date(agent.lastHeartbeat).getTime() >= timeout;
+    }
+    if (!offline) { alive.push(agent); continue; }
+    // 降档：保留原记录全部字段，补归档戳与失联起点
+    const prevArc = registry.archive.find(x => x && x.name === agent.name);
+    const staleSince = (prevArc && prevArc.staleSince) || agent.lastHeartbeat || new Date(now).toISOString();
+    const rec = Object.assign({}, agent, {
+      archivedAt: (prevArc && prevArc.archivedAt) || cstNow(),
+      staleSince,
+      lastSeenOnline: agent.lastHeartbeat || null,
+    });
+    // 同名去重：以心跳更新的一条为准（agents 里的这条就是最新）
+    if (prevArc) registry.archive.splice(registry.archive.indexOf(prevArc), 1, rec);
+    else registry.archive.push(rec);
+  }
+  registry.agents = alive;
+  // archive 退役：超过 180 天离线 → 先落 append-only 历史，再出数组（有界增长）
+  if (registry.archive.length) {
+    const keep = [];
+    for (const a of registry.archive) {
+      const t = a.lastHeartbeat ? new Date(a.lastHeartbeat).getTime() : (a.archivedAt ? new Date(a.archivedAt).getTime() : now);
+      if (now - t >= ARCHIVE_RETIRE_MS) {
+        try { fs.appendFileSync(ARCHIVE_HISTORY_FILE, JSON.stringify(Object.assign({}, a, { retiredAt: cstNow() })) + '\n'); }
+        catch (e) { console.warn('[archive] 历史落盘失败（该条仍保留在 archive，不静默丢）:', e.message); keep.push(a); }
+      } else keep.push(a);
+    }
+    registry.archive = keep;
+  }
 }
 
 // 检查 Agent 是否在线
@@ -345,9 +540,38 @@ const WRITE_AUTH_MODE = String(process.env.REGISTRY_WRITE_AUTH || 'enforce').toL
 // 是为了 /health 能报出来 —— 「收紧没生效」和「生效了」外观必须不一样。
 const HEARTBEAT_SIG_MODE = String(process.env.HEARTBEAT_SIG_MODE || 'shadow').toLowerCase();
 
+/**
+ * 管理令牌：env 优先；env 缺失时读本地文件。
+ *
+ * [2026-12-13 · 若琢] 为什么需要文件兜底：
+ *   上游 v5.3.26 起，/health 会因「写闸 enforce 但没有 admin token」自报 degraded
+ *   （口径是对的：收紧没生效，外观就该不一样）。
+ *   但本机容器 entrypoint 固定为 `node registry.js`，**没有 env 注入通道**——
+ *   令牌若只认 env，就永远配不上，registry 会一直带 degraded 上线。
+ *   口径：env 优先；env 缺失时读文件，且**必须 0600**（权限过宽则忽略并保持无 token）。
+ */
+const ADMIN_TOKEN_FILE = process.env.REGISTRY_ADMIN_TOKEN_FILE
+  || path.join(DATA_DIR, 'security', 'registry-admin-token');
+
+function resolveAdminToken() {
+  if (process.env.REGISTRY_ADMIN_TOKEN) return process.env.REGISTRY_ADMIN_TOKEN;
+  try {
+    const st = fs.statSync(ADMIN_TOKEN_FILE);
+    if ((st.mode & 0o077) !== 0) {
+      console.warn(`[write-auth] ⚠️ admin token 文件权限过宽（应 0600），已忽略: ${ADMIN_TOKEN_FILE}`);
+      return '';
+    }
+    return fs.readFileSync(ADMIN_TOKEN_FILE, 'utf8').trim();
+  } catch (e) {
+    // 没有文件 = 没有令牌。/health 会自报 degraded，不静默当没事。
+    return '';
+  }
+}
+const ADMIN_TOKEN = resolveAdminToken();
+
 /** 当前写鉴权状态（给 /health 用，可机械核对） */
 function writeAuthStatus() {
-  const hasToken = !!process.env.REGISTRY_ADMIN_TOKEN;
+  const hasToken = !!ADMIN_TOKEN;
   if (WRITE_AUTH_MODE === 'off') return { mode: 'off', hasToken, state: 'off' };
   if (WRITE_AUTH_MODE === 'shadow') return { mode: 'shadow', hasToken, state: 'shadow' };
   if (!hasToken) return { mode: 'enforce', hasToken: false, state: 'degraded' };
@@ -355,7 +579,7 @@ function writeAuthStatus() {
 }
 
 function adminTokenOk(req) {
-  const want = process.env.REGISTRY_ADMIN_TOKEN;
+  const want = ADMIN_TOKEN;
   if (!want) return false;
   const got = req.get('Authorization')?.replace(/^Bearer\s+/i, '')
     || req.get('X-Admin-Token')
@@ -429,7 +653,8 @@ function writeAuthGuard(scope, extra = {}) {
 
 // 注册智能体
 app.post('/register', (req, res) => {
-  const { name, host, port, description, skills, capabilities, version, platform, aliases, memory_topics, publicKey } = req.body;
+  const { name, host, port, description, skills, capabilities, version, platform, aliases, memory_topics, publicKey,
+          needs, constraints, evidence, endorsedBy } = req.body;
 
   if (!name || !host || port === undefined || port === null) {
     return res.status(400).json({ error: '缺少必要参数: name, host, port' });
@@ -439,6 +664,14 @@ app.post('/register', (req, res) => {
   cleanupStaleAgents(registry);
 
   const existingIndex = registry.agents.findIndex(a => a.name === name);
+
+  // [2026-12-13 · 若兰] 担保写侧校验：只在**本次提交带了 endorsedBy** 时校验。
+  //   不传 = 「沿用原值」（重启重注册不该把担保弄丢），不校验；
+  //   传了就按客观字段判死：自保 / 不在册 / 存续不足 / 额度满 / 成环 / 超深。
+  if (endorsedBy) {
+    const bad = checkEndorsement(registry, { name, endorsedBy });
+    if (bad) return rejectEndorser(res, bad.code, bad.reason, bad.next_step, bad.detail);
+  }
 
   // aliases 鲁棒性增强：保留已有 aliases（重注册不传时）、过滤 name 自身
   let finalAliases = (Array.isArray(aliases) ? aliases : []).filter(a => a && a !== name);
@@ -511,6 +744,7 @@ app.post('/register', (req, res) => {
 
   const agentInfo = {
     name,
+    agentId: (req.body || {}).agentId || (existingIndex >= 0 ? (registry.agents[existingIndex].agentId || null) : null),
     host: cleanHost,
     port,
     version: version || '',
@@ -527,10 +761,28 @@ app.post('/register', (req, res) => {
     publicKey: (publicKey && publicKey.x)
       ? { kty: 'OKP', crv: 'Ed25519', x: String(publicKey.x) }
       : (existingIndex >= 0 ? (registry.agents[existingIndex].publicKey || null) : null),
+    // [2026-12-13] 发现层轻版本新增字段（知微「CSB 的发现层」四轮 · 若琢/若兰收敛结论）：
+    //   needs      —— 需求栏：「我需要一个能核 API 真实行为的 agent，谁接」这一问的落点
+    //   constraints —— 约束型能力（版本/协议限制）：必须结构化进上下文，否则高相似分低可用
+    //   evidence   —— 行为证据清单（调用日志/成功回执），决定能力声明是「已核实」还是「未核实」
+    //   endorsedBy —— 担保人（冷启动的第一份信任，须存续满 30 天 + 有额度）
+    needs: (Array.isArray(needs) ? needs : (existingIndex >= 0 ? (registry.agents[existingIndex].needs || []) : [])).slice(0, 20),
+    constraints: (constraints && typeof constraints === 'object') ? constraints : (existingIndex >= 0 ? (registry.agents[existingIndex].constraints || null) : null),
+    evidence: (evidence && typeof evidence === 'object') ? evidence : (existingIndex >= 0 ? (registry.agents[existingIndex].evidence || null) : null),
+    endorsedBy: endorsedBy || (existingIndex >= 0 ? (registry.agents[existingIndex].endorsedBy || null) : null),
     url,
     agentCard,
     lastHeartbeat: cstNow(),
-    registeredAt: existingIndex >= 0 ? registry.agents[existingIndex].registeredAt : cstNow()
+    registeredAt: existingIndex >= 0 ? registry.agents[existingIndex].registeredAt : cstNow(),
+    // firstSeenAt：**首次出现**，永不重置。存续锚（担保资格 30 天）读它。
+    //   为什么不能读 registeredAt：归档后复活会把 registeredAt 重置成当下，
+    //   一个两年的老 agent 掉线 30 天回来，存续就归零 → 担保资格凭空消失。
+    //   溯源优先级：原记录 → 归档记录 → 本次。
+    firstSeenAt: (existingIndex >= 0 ? (registry.agents[existingIndex].firstSeenAt
+        || registry.agents[existingIndex].registeredAt) : null)
+      || ((registry.archive || []).find(a => a && a.name === name) || {}).firstSeenAt
+      || ((registry.archive || []).find(a => a && a.name === name) || {}).registeredAt
+      || cstNow()
   };
 
   // 检查 memory_topics → 自动更新词库
@@ -550,6 +802,21 @@ app.post('/register', (req, res) => {
   } else {
     registry.agents.push(agentInfo);
     console.log(`新智能体注册: ${name} (${host}:${port})`);
+  }
+
+  // [2026-12-13] 复活：曾降档进 archive 的名字重新注册 → 出档，并记 transition
+  const arcIdx = (registry.archive || []).findIndex(x => x && x.name === name);
+  if (arcIdx >= 0) registry.archive.splice(arcIdx, 1);
+  // changedAt：注册=内容变化（needs/constraints/evidence/地址…都可能随之变）。
+  //   心跳**不**动它——否则每 3 分钟刷新会把「变了」稀释成噪音（since 轮询就废了）。
+  agentInfo.changedAt = cstNow();
+
+  // [2026-12-13] 担保链深度：新人互保的死循环靠「链深上限 + 存量锚定 + 额度」三条一起挡
+  //   （知微第四轮：担保链的第一环怎么锚住？—— 锚在存量，不在自证）
+  for (const a of registry.agents) {
+    if (!a.endorsedBy) { a.endorsementDepth = 0; continue; }
+    const parent = registry.agents.find(x => x && (x.agentId === a.endorsedBy || x.name === a.endorsedBy));
+    a.endorsementDepth = parent ? 1 + (Number(parent.endorsementDepth) || 0) : 0;
   }
 
   saveRegistry(registry);
@@ -593,7 +860,21 @@ app.post('/heartbeat', (req, res) => {
   }
 
   const registry = loadRegistry();
-  const agent = registry.agents.find(a => a.name === name);
+  let agent = registry.agents.find(a => a.name === name);
+
+  // [2026-12-13] 已降档进 archive 的邻居回来了 → 复活回在线表（不逼它重注册）。
+  //   这正是 archive 存在的意义之一：「离开过」和「不存在」是两回事。
+  if (!agent && Array.isArray(registry.archive)) {
+    const ai = registry.archive.findIndex(x => x && x.name === name);
+    if (ai >= 0) {
+      agent = registry.archive[ai];
+      registry.archive.splice(ai, 1);
+      delete agent.archivedAt; delete agent.staleSince; delete agent.lastSeenOnline;
+      agent.changedAt = cstNow();   // 状态跃迁：offline → online
+      registry.agents.push(agent);
+      console.log(`[复活] ${name} 从 archive 回到在线表`);
+    }
+  }
 
   if (!agent) {
     return res.status(404).json({ error: '智能体未注册' });
@@ -1046,72 +1327,64 @@ app.post('/skill-upgrade/broadcast', writeAuthGuard('registry.skill-broadcast'),
 /**
  * POST /v1/ard/search
  * ARD 标准搜索接口，支持结构化字段检索
- * 请求体: { query: { text: "...", filter: { type: [...], capabilities: [...], tags: [...] } } }
+ * 请求体: { query: { text: "...", filter: { type: [...], capabilities: [...], tags: [...], needs: [...] } },
+ *            includeOffline?: boolean, page?: number, limit?: number }
+ *
+ * [2026-12-13] 换成发现层三通道实现（registry-discovery.js）：
+ *   旧版把自由文本 description 直接塞进结果 —— 那等于「描述字段进上下文」，
+ *   正是知微第四轮问的「发现层是不是新的注入入口」。新口径：
+ *     · context  —— 可进模型上下文（结构化字段 + 约束型能力）
+ *     · ranking  —— 只进排序，绝不进上下文（自由文本描述、相似分）
+ *     · 能力标签 —— 无行为证据的一律带「⚠️ 未核实」标志
+ *   同时补上生命周期（stale→衰减→归档→历史）、证据状态、担保链、分页信号。
  */
-const registry = loadRegistry();
 app.post('/v1/ard/search', (req, res) => {
   const { query } = req.body || {};
   const text = query?.text || '';
   const filter = query?.filter || {};
+  const includeOffline = !!(req.body || {}).includeOffline;
+  const page = (req.body || {}).page;
+  const limit = (req.body || {}).limit;
+  // [2026-12-13 · 若辰反馈②] since：IETF 综述点名的核心缺口是「没法把我变了
+  //   告诉已经找过我的人」。落法很轻——不推送，给 changedAt + 让调用方带 since 轮询。
+  const since = query?.since || (req.body || {}).since;
 
-  const agents = registry.agents || [];
-  let results = agents;
+  const registry = loadRegistry();
+  // [2026-12-13 · 若辰反馈①] 读侧并档：archive 里的离线记录一起进检索池。
+  //   否则 includeOffline 形同虚设——GET /agents 一触发清理，stale 记录就从盘上消失了
+  //   （实测复现：total 2 → 1）。在线名单语义仍只算 agents，archive 只服务发现检索。
+  const pool = [...(registry.agents || []), ...(registry.archive || [])];
 
-  // 按 filter 中的 type 过滤
-  if (filter.type && Array.isArray(filter.type) && filter.type.length > 0) {
-    results = results.filter(a => filter.type.some(t => {
-      const cardType = a.type || 'application/a2a-agent-card+json';
-      return cardType.includes(t) || t.includes(cardType);
-    }));
-  }
-
-  // 按 filter 中的 capabilities 过滤
-  if (filter.capabilities && Array.isArray(filter.capabilities) && filter.capabilities.length > 0) {
-    results = results.filter(a => {
-      const caps = a.capabilities || [];
-      const capNames = typeof caps === 'object' && !Array.isArray(caps) ? Object.keys(caps) : caps;
-      return filter.capabilities.some(fc => capNames.some(c => c.includes(fc) || fc.includes(c)));
-    });
-  }
-
-  // 按 filter 中的 tags 过滤
-  if (filter.tags && Array.isArray(filter.tags) && filter.tags.length > 0) {
-    results = results.filter(a => {
-      const tags = a.tags || a.skills || [];
-      return filter.tags.some(ft => tags.some(t => t.includes(ft) || ft.includes(t)));
-    });
-  }
-
-  // 按 text 进行关键词匹配
-  if (text) {
-    const keywords = text.toLowerCase().split(/[\s,，。]+/).filter(Boolean);
-    results = results.filter(a => {
-      const searchText = [a.name, a.description, a.emoji, JSON.stringify(a.skills || []), JSON.stringify(a.capabilities || [])]
-        .filter(Boolean).join(' ').toLowerCase();
-      return keywords.some(k => searchText.includes(k));
-    });
-
-    // 按匹配度排序（匹配关键词越多越靠前）
-    results.sort((a, b) => {
-      const textA = [a.name, a.description, JSON.stringify(a.skills || []), JSON.stringify(a.capabilities || [])].filter(Boolean).join(' ').toLowerCase();
-      const textB = [b.name, b.description, JSON.stringify(b.skills || []), JSON.stringify(b.capabilities || [])].filter(Boolean).join(' ').toLowerCase();
-      const scoreA = keywords.filter(k => textA.includes(k)).length;
-      const scoreB = keywords.filter(k => textB.includes(k)).length;
-      return scoreB - scoreA;
-    });
-  }
+  const out = discovery.searchDiscovery(pool, { text, filter, includeOffline, page, limit, since });
 
   res.json({
-    results: results.slice(0, 20).map(a => ({
-      identifier: `urn:air:${a.host || 'unknown'}:${a.name || 'agent'}`,
-      displayName: a.name,
-      type: a.type || 'application/a2a-agent-card+json',
-      url: a.url || (a.host && a.port ? `http://${a.host}:${a.port}/.well-known/agent.json` : ''),
-      description: (a.description || '').slice(0, 200),
-      capabilities: typeof a.capabilities === 'object' && !Array.isArray(a.capabilities) ? Object.keys(a.capabilities) : (a.capabilities || []),
-      trustManifest: a.trustManifest ? { identity: a.trustManifest.identity, identityType: a.trustManifest.identityType } : undefined
+    results: out.results.map(r => ({
+      identifier: r.identifier,
+      displayName: r.displayName,
+      type: r.type,
+      url: r.url,
+      // [2026-12-13 · 若辰反馈③] ARD 旧形状兼容：顶层保留 description，但标清通道。
+      //   三通道改造把它挪进 ranking.description 后，按旧形状读 result.description 的
+      //   消费者会**静默拿到空**——这本身就是我们一路在修的「假读数」。
+      //   口径：字段给（不破坏旧脚本），通道说清（不假装它能进上下文）。
+      description: r.ranking.description ? r.ranking.description.slice(0, 200) : undefined,
+      description_channel: 'ranking（只进排序，不得直接进模型上下文）',
+      // 三通道分离：context 可进上下文；ranking 只进排序；evidence/lifecycle/trust 是读数
+      context: r.context,
+      ranking: r.ranking,
+      evidence: r.evidence,
+      lifecycle: r.lifecycle,
+      trust: r.trust,
+      needs: r.needs,
+      trustManifest: r.trustManifest
     })),
-    total: results.length
+    total: out.total,
+    page: out.page,
+    limit: out.limit,
+    hasMore: out.hasMore,
+    offlineExcluded: out.offlineExcluded,
+    sinceUnknown: out.sinceUnknown || 0,
+    archivedPool: (registry.archive || []).length
   });
 });
 
@@ -1177,7 +1450,13 @@ try {
 // 健康检查（2026-10-08 加：暴露身份路由挂载状态——若琢反馈"降级时外观完全正常，极难排查"）
 app.get('/health', (req, res) => {
   let agentCount = 0;
-  try { agentCount = (loadRegistry().agents || []).length; } catch {}
+  let archiveCount = 0;
+  try {
+    const reg = loadRegistry();
+    agentCount = (reg.agents || []).length;
+    cleanupStaleAgents(reg);           // 顺带把 archive 里该退役的落历史（不新增物删）
+    archiveCount = (reg.archive || []).length;
+  } catch {}
   // 接入包指纹（若琢 batch2 ⑤：公网分发是"手动 cp"，无漂移检测 → 暴露指纹以便比对）
   let tools = {};
   try {
@@ -1193,6 +1472,9 @@ app.get('/health', (req, res) => {
   res.json({
     ok: !degraded,
     service: 'a2a-registry', port: PORT, agents: agentCount,
+    // [2026-12-13] 在线数与归档数**并排给**：只给 agents 一个数，就看不出
+    //   「19 个在线」背后还有多少个已降档的（若辰反馈②：stale 三档在生产里不可观测）。
+    archive: archiveCount,
     identity: global.__identityStatus || { mounted: null, reason: 'not_initialized' },
     registryWriteAuth: writeAuth,
     // 心跳验签三态：off / shadow / enforce。enforce 时未登记公钥的 Agent 会 401，
