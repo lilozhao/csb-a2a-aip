@@ -216,6 +216,10 @@ async function main() {
           const j = JSON.parse(d);
           const t = j.result?.task;
           console.log(`task   = ${t?.id || '—'} · ${t?.status?.state || j.error?.message || ''}`);
+        if (process.env.DUMP_FULL) {
+          console.log('--- FULL RESPONSE ---');
+          console.log(JSON.stringify(j, null, 2).slice(0, 8000));
+        }
         } catch { console.log(d.slice(0, 400)); }
         console.log(`\n--- token（回执要让对方独立验签，贴这段）---\n${sign.token}`);
       });

@@ -211,7 +211,7 @@ function traceMiddleware(options = {}) {
           path: req.originalUrl || req.url || '',
           durationMs: duration,
           ip: req.ip || req.socket?.remoteAddress || null,
-          details: body?.params?.message?.parts?.[0]?.text?.substring(0, 50) || '',
+          details: String(body?.params?.message?.parts?.[0]?.text ?? '').substring(0, 50),
         });
       }
     });

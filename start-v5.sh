@@ -7,6 +7,18 @@ export A2A_PORT=${A2A_PORT:-$(node -e "console.log(require('./identity.json').po
 if [ -f .env.a2a ]; then
   . ./.env.a2a
 fi
+# ============================================================
+# [2026-10-14 · 升级到 5.2.1 时保留] 加载 a2a-v5.env 单一真相源
+#   本项目 start-v5.sh 自 10-03 版起不再 source a2a-v5.env，而本实例的
+#   A2A_SECURITY_HANDSHAKE_* 只写在那个文件里 → 不补就会静默禁用握手。
+#   a2a-v5.env 在 .gitignore 内，不会入别人的库。
+# ============================================================
+if [ -f a2a-v5.env ]; then
+  set -a
+  . ./a2a-v5.env
+  set +a
+fi
+
 # 加载本地敏感配置（gateway token 等）
 # 2026-09-11 修复：之前只加载 .env.a2a，.env 里的 A2A_GATEWAY_TOKEN 进不来
 #   → bridge 注入缺 token（同一类 root cause：配置未进进程）
