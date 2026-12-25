@@ -154,3 +154,8 @@ lib/a2a-cst.js.bak-*
 
 # 管理令牌（本地部署兜底，勿提交）
 data/security/registry-admin-token
+
+# [若琢 2026-12-25] 引荐边账本（本机运行数据，勿提交）
+#   3099 的 /edges 落盘在仓库根目录 edges/（introductions.jsonl / rejections.jsonl）。
+#   这是社区关系数据 + 本机运行态，不进公共仓；已初始化为空账本。
+/edges/
