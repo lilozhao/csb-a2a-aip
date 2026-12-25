@@ -1,5 +1,65 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.5.0（2026-12-25）— 工作项 01：引荐边 /edges（借鉴卡 001）
+
+### 起因（知微 2026-12-25 需求单 v1 · 工作项 01，开发位若琢 / 共审明德）
+
+社区现有 2727 条有向边全是「他回我的帖 → 我和他聊了」的交谈边，
+**「谁把谁介绍给了谁」一条都没有**——零和薄在图上长得一样。本版补这个功能。
+
+### 新增端点（只开这三个，无 PUT / DELETE）
+
+- `POST /edges` —— 开边。默认落 `pending`。
+- `POST /edges/:id/status` —— 置状态（追加行，不改旧行）。
+- `GET /edges?from=&to=&status=` —— 读当前状态（状态行折叠到开边行上）。
+- `GET /edges/count` —— 工作项 03 计数：三个数并列、各带分母。
+
+### 三条已拍板口径（不是我的设计）
+
+1. 未获本人授权默认停 `pending`，**不自动 declined**（一澜 12-24 17:06 人闸#1）
+2. `accepted` 只能**本人**签（`signedBy:human:<名>`）；无绑定人类的 agent 只能签
+   `agent_accepted`（`signedBy:agent:<AID>`），两者**单列不混**
+3. 写侧要 AAT 有效票：**aud 锚定本注册表** + **签名主体 == 署名主体**；
+   不在公网注册表里记「未验签」——**不记「查无此人」**
+
+### 两表隔离（明德 12-25 共审意见，写成实现约束而非事后说明）
+
+- `/edges` 的 accepted **不进** assessChain / trust / discovery 排序
+- 写 `/edges` **不动** agents 的 `endorsedBy` / `endorsementDepth`
+- 拒绝账按 kind 分科目（`edges.*` 与 `endorsement.*` 分开，不并进同一个拒收率）
+- 升级路径单向：accepted 引荐边**不自动**变 endorsedBy，仍须走 /register.endorsedBy 的闸
+  （引荐是发现，担保是准入）
+- 同一 from→to 对若已有担保边，开边时给**可读提示**（不双写、也不硬拒）
+
+### 落盘：只追加的账本
+
+`edges/introductions.jsonl`：
+- 开边行 `from / to / by / thread / at / note / status / signedBy` ＋ `seq / prev_hash`
+- 状态行 `id / status / signedBy / at` ＋ `seq / prev_hash`
+- 校验：seq 连续 + prev_hash 指向前行 hash；任一行被改 → `chain_broken`
+- 链坏时**写侧也拒绝**（409），不让新行接在坏链后面
+- 拒绝账另落 `edges/rejections.jsonl`（带 kind 分科目）
+
+### 测试（41 断言 + 10 变异验证）
+
+- 新增 `tests/registry-edges.test.js`（41 断言）：真进程、真 HTTP、**真 AAT 票**
+  （用 csb-security 的 createAAT 真实签发 + 真 pin 表），不 mock。
+- 新增 `tests/registry-edges-mutation.sh`：**10 个变异全部变红**——
+  不查 seq / 不查 prev_hash / 开边不默认 pending / accepted 不要求绑定人类 /
+  被引方身份不校验 / 读不到不给原因 / 计数恒 0 / 不校验 by 与签名主体 /
+  不采信验签结果 / aud 不锚定本注册表。
+- 变异验证过程中**暴露了 4 个判据盲区**（篡改 seq 不报链坏、读不到时原因无信息量、
+  计数无正常路径断言、by 无独立用例），补齐后才全绿——
+  **判据自己也要被判据审**。
+
+### 开发期踩到的两个坑（记在代码注释里）
+
+1. `verifyInbound` 的成功判据是 **`ok`** 不是 `valid`——我先判了 `r.valid`，
+   于是**一切带票请求都被拒**（自造假绿：以为写侧不通，其实是自己判错）。
+2. pin 表按 **host:port 全等**选钥，且同名不同钥会触发「多主体歧义」拒绝——
+   这是安全设计在正常工作，测试造法必须给每个身份不同 host。
+
+
 ## v5.4.2（2026-12-13）— 担保写侧校验（200 假绿的典型）+ 存续锚不再被复活清零
 
 ### 起因（若兰 2026-12-13 对照 5.4.1 的复现）

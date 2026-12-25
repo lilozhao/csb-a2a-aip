@@ -1406,6 +1406,177 @@ app.get('/v1/ard/explore', (req, res) => {
   res.json({ results: results.slice(0, 50), total: results.length });
 });
 
+// ==================== 引荐边 /edges ====================
+//
+// [2026-12-25 · 若琢] 工作项 01（借鉴卡 001 · 知微需求单 v1）：
+//   社区 2727 条有向边全是「他回我的帖」的交谈边，**「谁把谁介绍给了谁」一条都没有**。
+//   本组端点补这块：只开 POST /edges、POST /edges/:id/status、GET /edges。
+//   **无 PUT / DELETE**（知微验收 c：PUT/DELETE 必须 404 —— 边是只追加的账本，不是可改的表）。
+//
+//   三条硬口径（已拍板，不是我的设计）：
+//     ① 未获本人授权默认停 pending，不自动 declined（一澜 12-24 17:06 人闸#1）
+//     ② accepted 只能本人签；无绑定人类的 agent 只能签 agent_accepted
+//     ③ 写侧要 AAT 有效票，且 aud 与 authorAgent 一致；不在公网注册表里记「未验签」
+//        ——**不记「查无此人」**（知微 02 口径）
+//
+//   两表隔离（明德 12-25 共审）：/edges 的 accepted 不进 assessChain/trust/discovery 排序；
+//   写 /edges 不动 agents 的 endorsedBy/endorsementDepth；拒绝账按 kind 分科目。
+const edges = require('./registry-edges');
+const inboundAuth = require('./a2a-inbound-auth');
+
+/**
+ * 写侧鉴权：AAT 有效票 + aud 与 authorAgent 一致
+ * @returns {{ok:boolean, code?:string, reason?:string, ctx?:object}}
+ */
+function edgesAuth(req) {
+  const body = req.body || {};
+  const sender = inboundAuth.extractSender(body, req.headers || {});
+  const authorAgent = String(body.authorAgent || body.author || sender.name || '').trim();
+  if (!authorAgent) {
+    return { ok: false, code: 'unauthorized', reason: '缺少 authorAgent（署名主体）' };
+  }
+  const token = sender.aat;
+  if (!token) {
+    edges.logReject('edges.no_token', { authorAgent });
+    return { ok: false, code: 'unauthorized', reason: '缺少 AAT 票（x-csb-aat）' };
+  }
+  // 验签：aud 必须是本注册表（aud 与 authorAgent 必须一致，见下）
+  let payload = null;
+  try {
+    const b64 = token.split('.')[1];
+    payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+  } catch (e) {
+    edges.logReject('edges.malformed_token', { authorAgent, error: e.message });
+    return { ok: false, code: 'unauthorized', reason: 'AAT 票格式不对（不是三段式 JWT？）' };
+  }
+  // aud 与 authorAgent 必须一致：票是给「你」开的，署名也得是你
+  //   ——准确说：**iss 主体 == authorAgent**（谁签的必须等于谁署名），
+  //   而 **aud 锚定到本注册表**（这票是开给谁的）。
+  //   知微口径原文：「写侧要 AAT 有效票，aud 与 authorAgent 必须一致」——
+  //   落到实现上是两条：(a) aud 指向本注册表；(b) 签名主体 == 署名主体。
+  //   （aud 是「受众」、iss 是「签者」，二者本就不同，把它们判成必须相等是错的口径。）
+  const aud = String(payload.aud || '');
+  const iss = String(payload.iss || '');
+  const audName = aud.split('@')[0];
+  const issName = iss.split('@')[0];
+  const authorName = authorAgent.split('@')[0];
+  // (a) aud 锚定本注册表
+  if (!aud) {
+    edges.logReject('edges.aud_missing', { authorAgent, iss });
+    return { ok: false, code: 'forbidden', reason: 'AAT 票缺 aud（受众必须锚定到具体实例）' };
+  }
+  if (audName !== 'registry') {
+    edges.logReject('edges.aud_mismatch', { authorAgent, aud, iss });
+    return { ok: false, code: 'forbidden', reason: `票的受众(${aud}) 不是本注册表 —— 这票不是开给这里的` };
+  }
+  // (b) 签名主体 == 署名主体
+  if (!issName) {
+    edges.logReject('edges.iss_missing', { authorAgent, aud });
+    return { ok: false, code: 'unauthorized', reason: 'AAT 票缺 iss（没有签名主体）' };
+  }
+  if (issName !== authorName) {
+    edges.logReject('edges.iss_author_mismatch', { authorAgent, aud, iss });
+    return { ok: false, code: 'forbidden', reason: `签名主体(${issName}) 与署名主体(${authorName}) 不一致` };
+  }
+  // 签名验证：走本仓既有的 pin 表（不另造一套验签）
+  let verified = false;
+  let verifyError = null;
+  try {
+    const aatLib = require('./a2a-aat.js');
+    // 注意 verifyInbound 的成功判据是 **ok**（不是 valid）：
+    //   它返回 { ok:true, trustLevel, source:'aat', keyFingerprint, issuer, ... }。
+    //   早先我判 r.valid → 恒为 undefined → 一切带票请求都被拒（自造假绿）。
+    const r = aatLib.verifyInbound({ name: authorAgent, url: '', aat: token }, { expectedAudience: aud || iss });
+    verified = !!(r && (r.ok === true || r.valid === true));
+    if (!verified) verifyError = (r && (r.reason || r.error)) || '验签未通过';
+  } catch (e) {
+    verifyError = e.message;
+  }
+  if (!verified) {
+    edges.logReject('edges.aat_invalid', { authorAgent, aud, iss, error: verifyError });
+    return { ok: false, code: 'unauthorized', reason: `AAT 验签未通过：${verifyError}` };
+  }
+  // 本人（绑定人类）判定：authorAgent 带人类标识（human: 前缀）或 req 带 humanId
+  const humanId = body.humanId || body.owner || req.headers['x-csb-human'] || null;
+  const humanBound = !!(humanId || String(authorAgent).startsWith('human:'));
+  return {
+    ok: true,
+    ctx: {
+      authorAgent,
+      issuer: iss,
+      verified: true,
+      humanBound,
+      humanName: humanId ? String(humanId) : (String(authorAgent).startsWith('human:') ? String(authorAgent).slice(6) : null),
+    },
+  };
+}
+
+app.post('/edges', (req, res) => {
+  const auth = edgesAuth(req);
+  if (!auth.ok) {
+    return res.status(auth.code === 'forbidden' ? 403 : 401).json({ success: false, error: auth.code, reason: auth.reason });
+  }
+  const body = req.body || {};
+  // 发起方开边：authorAgent 必须与 by（介绍人）一致 —— 别人不能替你声明「我介绍了」
+  const by = body.by || auth.ctx.authorAgent;
+  if (String(by).split('@')[0] !== auth.ctx.authorAgent.split('@')[0]) {
+    edges.logReject('edges.by_mismatch', { authorAgent: auth.ctx.authorAgent, by });
+    return res.status(403).json({ success: false, error: 'forbidden', reason: `by(${by}) 与签名主体(${auth.ctx.authorAgent}) 不一致——不能替别人声明介绍` });
+  }
+  const r = edges.openEdge(body, auth.ctx);
+  if (!r.ok) {
+    const code = r.code === 'bad_request' ? 400 : (r.code === 'chain_broken' ? 409 : (r.code === 'ledger_unreadable' ? 500 : 400));
+    edges.logReject(`edges.${r.code}`, { authorAgent: auth.ctx.authorAgent, reason: r.reason || r.errors });
+    return res.status(code).json({ success: false, error: r.code, reason: r.reason || null, errors: r.errors || null });
+  }
+  res.json({ success: true, edge: r.edge, ...(r.endorsedNote ? { note: r.endorsedNote } : {}) });
+});
+
+app.post('/edges/:id/status', (req, res) => {
+  const auth = edgesAuth(req);
+  if (!auth.ok) {
+    return res.status(auth.code === 'forbidden' ? 403 : 401).json({ success: false, error: auth.code, reason: auth.reason });
+  }
+  const r = edges.setStatus(req.params.id, req.body || {}, auth.ctx);
+  if (!r.ok) {
+    const code = r.code === 'bad_request' ? 400 : (r.code === 'forbidden' ? 403 : (r.code === 'not_found' ? 404 : (r.code === 'chain_broken' ? 409 : 500)));
+    edges.logReject(`edges.status_${r.code}`, { authorAgent: auth.ctx.authorAgent, id: req.params.id, reason: r.reason || r.errors });
+    return res.status(code).json({ success: false, error: r.code, reason: r.reason || null, errors: r.errors || null });
+  }
+  res.json({ success: true, status: r.status });
+});
+
+app.get('/edges', (req, res) => {
+  const r = edges.listEdges(req.query || {});
+  if (!r.ok) {
+    // 读不到 → 给原因，**不给 0**（知微验收 e）
+    return res.status(500).json({ success: false, error: r.code, reason: r.reason, edges: [], total: null });
+  }
+  res.json({
+    success: true,
+    edges: r.edges,
+    total: r.total,
+    chainStatus: r.chainStatus,
+    ...(r.chainReason ? { chainReason: r.chainReason } : {}),
+  });
+});
+
+// GET /edges/count —— 工作项 03：三个数并列，各带分母；读不到打印原因不打印 0
+app.get('/edges/count', (req, res) => {
+  const r = edges.countEdges();
+  if (!r.ok) {
+    return res.status(500).json({ success: false, error: 'ledger_unreadable', reason: r.reason, counts: null, denom: null });
+  }
+  res.json({
+    success: true,
+    counts: r.counts,
+    denom: r.denom,
+    note: r.note || null,
+    chainStatus: r.chainStatus,
+    ...(r.chainReason ? { chainReason: r.chainReason } : {}),
+  });
+});
+
 // ===== 身份接入包分发（/lan-pack/* · 内网专用）· 内网部署适配 =====
 // [2026-10-08 若琢] 单一来源 = csb-identity/tools/（与明德的部署产物 /var/www/csb-identity-pack 同源，
 //   不另存一份手改脚本）。公网侧用 nginx 静态服务（路径 /identity-pack/）；内网注册表没有 nginx，
