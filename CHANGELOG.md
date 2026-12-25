@@ -1,5 +1,37 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.5.3（2026-12-25）— 对外广告端口支持：A2A_PUBLIC_PORT（frp 映射不再复用监听端口）
+
+### 起因
+
+frp 下本地监听 `3100`、公网隧道 `7101`。`A2A_HOST` 已能把「对外 host」改掉，但注册/心跳/
+AgentCard / ai-catalog 的端**口**仍复用监听端口 `A2A_PORT` → 注册表写 7101、AgentCard 写 3100，
+邻居拿到的端点拨不通。需要把「监听端口」与「对外广告端口」分开。
+
+> 若兰 17:18 已先推 `a3bba95`（server_v5 内联 ADVERTISE_PORT）。本版在她基础上收口：
+> 抽 `a2a-advertise-port.js` + 单测、注册/心跳 host 接 `A2A_HOST`、补文档与版本号。
+
+### 改动
+
+- 新增 `a2a-advertise-port.js`：优先级 `A2A_PUBLIC_PORT > identity.publicPort > 监听端口`；
+  兼容缺省（不设则行为与旧版一致）。
+- `server_v5.js`：注册、心跳、`/.well-known/agent.json`、`/.well-known/ai-catalog.json`、
+  AID 兜底统一用 `A2A_ADVERTISE_PORT`；注册/心跳的 host 优先 `A2A_HOST`（仍保留
+  `identity.publicHost` 等回退与「缺 host 就报错」的旧约束）。
+- `.env.example` 补 `A2A_PUBLIC_PORT` 说明；启动脚本设
+  `A2A_HOST=csbc.lilozkzy.top` + `A2A_PUBLIC_PORT=7101`，监听仍是 `A2A_PORT=3100`。
+
+### 测试
+
+- 新增 `tests/advertise-port.test.js`：7 条优先级/回落断言。
+- 全量回归 197/197（另：`advertise-host` 原判据保留）。
+
+### 边界
+
+- 只改「对外广告」。AAT 的 `iss` / AID 的 `agent_id` 与 `identity.a2a_url` 保持原内部标识
+  （身份不因端口映射改写，避免 `issuer_host_mismatch`）。
+- 监听仍为 3100；frp 仍 3100→7101。容器内直探公网端口会 hairpin 超时，不能作为可达性判据；外部可达性由邻居实测。
+
 ## v5.5.2（2026-12-25）— 01 `/edges` 对齐 02「三态与签名口径 v1」（若兰五条 + 论坛四条）
 
 ### 起因

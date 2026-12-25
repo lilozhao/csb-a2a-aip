@@ -102,11 +102,6 @@ try {
   console.warn('[A2A] 跨库身份一致性检查跳过：', e.message);
 }
 const port = process.env.A2A_PORT || identity.port || 3100;
-// [2026-12-25 若兰] 对外广告端口可与监听端口不同：走 frp/反代时监听 3100、对外是 7102。
-//   此前 register / heartbeat / agent card 都直接用监听端口 → 隧道实例在注册表里登记成
-//   3100，邻居连的是「对方机器上没有的那个 3100」。优先级：env A2A_PUBLIC_PORT > identity.publicPort > port
-//   只改「对外说出口」，不改 BIND/监听（listen 仍用 port）。
-const ADVERTISE_PORT = parseInt(process.env.A2A_PUBLIC_PORT || identity.publicPort || port, 10);
 // [2026-10-24] 版本号改为从 VERSION 文件读取（回退 package.json，最后回退常量）。
 // 原实现硬编码 '5.0.1'，升到 5.1.0 后 /health 与 agent card 仍报 5.0.1 ——
 // 明德 2026-10-24 升级后实测发现（"health 报告的版本号不可信"）。
@@ -134,6 +129,8 @@ let heartbeatTimer = null;
 //   解析逻辑抽到 a2a-advertise-host.js，v4/v5 共用，避免第二真相源。
 //   优先级：env A2A_HOST > identity.publicHost > identity.host > config.getSelf?.()?.host > 'localhost'
 const A2A_ADVERTISE_HOST = require('./a2a-advertise-host')(identity, config);
+// 对外广告端口（frp/nginx 映射时与监听端口不同）：env A2A_PUBLIC_PORT > identity.publicPort > 监听端口。
+const A2A_ADVERTISE_PORT = require('./a2a-advertise-port')(identity, port);
 
 async function registerToRegistry() {
   try {
@@ -146,10 +143,10 @@ async function registerToRegistry() {
       console.log('[A2A] ⏭️ A2A_SKIP_REGISTER=1 → 跳过注册（测试/本地实例不污染注册表）');
       return { skipped: true };
     }
-    // 若兰一页纸 #4：要求本地 identity.json 必带 publicHost；缺则回落会串台
-    const publicHost = identity.publicHost || identity.host || config.getSelf?.()?.host;
+    // 对外 host 单一来源：A2A_HOST > identity.publicHost > identity.host > config；全缺会串台
+    const publicHost = process.env.A2A_HOST || identity.publicHost || identity.host || config.getSelf?.()?.host;
     if (!publicHost) {
-      throw new Error('[registerToRegistry] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
+      throw new Error('[registerToRegistry] 缺对外 host（A2A_HOST / identity.publicHost / identity.host / config.getSelf 全空）');
     }
     const extras = aipIntegration ? (aipIntegration.getAdapter()?.getRegistrationExtras() || {}) : {};
     // 注册即登记公钥（心跳验签用）。拿不到私钥就传 undefined，
@@ -164,7 +161,7 @@ async function registerToRegistry() {
     const body = JSON.stringify({
       name: identity.name,
       host: publicHost,
-      port: ADVERTISE_PORT,
+      port: A2A_ADVERTISE_PORT,
       version: A2A_VERSION,
       // [2026-09-16] 平台声明取 identity.platform（**不用 identity.adapter** —— 那是 LLM 路由字段）
       platform: identity.platform || 'openclaw',
@@ -206,12 +203,12 @@ async function registerToRegistry() {
 
 async function sendHeartbeat() {
   try {
-    // 若兰一页纸 #4：identity.publicHost 必填；缺则回落会串台
-    const publicHost = identity.publicHost || identity.host || config.getSelf?.()?.host;
+    // 对外 host 单一来源：A2A_HOST > identity.publicHost > identity.host > config；全缺会串台
+    const publicHost = process.env.A2A_HOST || identity.publicHost || identity.host || config.getSelf?.()?.host;
     if (!publicHost) {
-      throw new Error('[sendHeartbeat] identity.json 缺 publicHost/host，且 config.getSelf() 也失败');
+      throw new Error('[sendHeartbeat] 缺对外 host（A2A_HOST / identity.publicHost / identity.host / config.getSelf 全空）');
     }
-    const portNum = ADVERTISE_PORT;
+    const portNum = A2A_ADVERTISE_PORT;
 
     // 心跳签名（六步 conformance ⑤）：让注册表能证明「是他本人报的到」。
     // 拿不到私钥时**不降级成裸心跳**——降级等于把自己锁死在不及格状态，
@@ -1481,10 +1478,10 @@ app.get('/a2a/aid', (req, res) => {
     }
     // 兜底：从本地身份生成最小 AID 视图
     return res.json({
-      agent_id: `${identity.name}@${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}`,
+      agent_id: `${identity.name}@${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}`,
       name: identity.name,
       emoji: identity.emoji || '',
-      endpoint: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/a2a/json-rpc`,
+      endpoint: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/a2a/json-rpc`,
       capabilities: identity.capabilities || {},
     });
   } catch (e) {
@@ -1600,8 +1597,8 @@ function buildLocalCard() {
     type: 'persistent',
     status: 'online',
     endpoints: {
-      jsonrpc: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/a2a/json-rpc`,
-      rest: { sendMessage: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/message:send`, getTask: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/tasks/`, listTasks: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/tasks`, cancel: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/tasks/:id/cancel`, stream: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/a2a/stream/:id` },
+      jsonrpc: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/a2a/json-rpc`,
+      rest: { sendMessage: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/message:send`, getTask: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/tasks/`, listTasks: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/tasks`, cancel: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/tasks/:id/cancel`, stream: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/a2a/stream/:id` },
     },
     capabilities: Object.entries(identity.capabilities || {})
       .filter(([, v]) => v === true)
@@ -1649,8 +1646,8 @@ app.get('/.well-known/ai-catalog.json', (req, res) => {
         'agent-card'
       ],
       endpoints: {
-        a2a: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}`,
-        agentCard: `http://${A2A_ADVERTISE_HOST}:${ADVERTISE_PORT}/.well-known/agent.json`
+        a2a: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}`,
+        agentCard: `http://${A2A_ADVERTISE_HOST}:${A2A_ADVERTISE_PORT}/.well-known/agent.json`
       },
       tags: identity.tags || ['ai-agent', 'a2a'],
       metadata: {
