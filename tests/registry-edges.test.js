@@ -31,7 +31,7 @@ const assert = require('assert');
 
 const REPO = path.join(__dirname, '..');
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'edges-'));
-const PORT = 37000 + Math.floor(Math.random() * 1500);
+const PORT = 39500 + Math.floor(Math.random() * 1500);   // 独立端口段：避开其它测试的 37000/38000 段
 const EDGES_DIR = path.join(DATA, 'edges');
 
 let pass = 0, fail = 0;
@@ -98,6 +98,9 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     env: {
       ...process.env, REGISTRY_PORT: String(PORT), A2A_DATA_DIR: DATA,
       A2A_EDGES_DIR: EDGES_DIR, REGISTRY_WRITE_AUTH: 'off',
+      // 身份写者锁是**仓库级单例**（csb-identity/data/.writer.lock，不随 A2A_DATA_DIR 变），
+      //   并行跑时多个 registry 抢同一把锁 → 抢不到的那个降级 → 本测试被环境拖红。
+      A2A_IDENTITY_DATA: path.join(DATA, 'identity'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -206,6 +209,10 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     check('g2 被引方自签 agent_accepted → 200', r.status === 200, 'http=' + r.status + ' ' + (r.text || '').slice(0, 160));
     const st2 = r.json && r.json.status;
     check('g3 状态行带 signedBy（agent: 前缀）', st2 && String(st2.signedBy).startsWith('agent:'), JSON.stringify(st2));
+    // [2026-12-25 · 若兰口径] agent_accepted 的 signedBy 必须**带域标识**（含 host:port）
+    check('g3b agent_accepted 的 signedBy 带域标识（若兰口径：agent:<AID>@<domain>）',
+      st2 && /^agent:[^@]+@[^@]+:\d+$/.test(String(st2.signedBy)),
+      String(st2 && st2.signedBy));
 
     // 无绑定人类却要 accepted → 403
     r = await req('POST', `/edges/${edgeId}/status`, { status: 'accepted', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
@@ -299,6 +306,27 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     check('i5 pending 单列不混进那三个数',
       r.json && r.json.counts.pending === 0 && r.json.denom === 3,
       JSON.stringify(r.json && r.json.counts));
+
+    // ── 区分「自报 authorAgent」与「验签 issuer」：authorAgent 只写名字（不带域），
+    //    signedBy 必须仍带域（若兰口径）——证明它取的是密码学身份，不是自报。
+    const bareName = 'bare-agent@127.0.0.9:3100';
+    // 用 third-agent 的钥签，但 body 的 authorAgent 写成不带域的名字
+    const rr2 = await req('POST', '/edges', {
+      from: 'x@127.0.0.9:3100', to: 'third-agent@127.0.0.3:3100',
+      by: 'third-agent@127.0.0.3:3100',
+      authorAgent: 'third-agent',                    // 自报只写名字，不带域
+    }, hBy('third-agent'));
+    check('g5 带自报（名字不带域）也能开边（署名按 issuer 认）', rr2.status === 200,
+      'http=' + rr2.status + ' ' + (rr2.text || '').slice(0, 140));
+    if (rr2.status === 200) {
+      const sr2 = await req('POST', `/edges/${rr2.json.edge.id}/status`, {
+        status: 'agent_accepted', authorAgent: 'third-agent',
+      }, hBy('third-agent'));
+      const sb = sr2.json && sr2.json.status && sr2.json.status.signedBy;   // 注意别撞上 sr2.status（HTTP 码）
+      check('g5b signedBy 取的是**验签 issuer**（带域），不是自报的名字',
+        sb && /^agent:third-agent@127[.]0[.]0[.]3:3100$/.test(String(sb)),
+        String(sb) + ' | http=' + sr2.status + ' ' + (sr2.text || '').slice(0, 160));
+    }
 
     // ───────── h) 两表隔离 ─────────
     const regBefore = JSON.parse(fs.readFileSync(path.join(DATA, 'a2a_registry.json'), 'utf8'));

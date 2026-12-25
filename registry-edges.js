@@ -212,7 +212,10 @@ function setStatus(id, body, ctx) {
   // 权限：被引方能签；发起方**不能**替被引方签 accepted（未获本人授权默认停 pending）。
   //   比对口径：**AID 整体相等**（含 host:port），不只比 @ 前面的名字——
   //   只比名字会让「同名不同主机」混淆（知微验收里 by/to 都是完整 AID）。
-  const signer = ctx.authorAgent || ctx.issuer || '';
+  //   主体比对用**验签后的 issuer**（密码学身份，必然带域），不(body)自报的 authorAgent：
+  //   自报可能只写名字（「third-agent」）、可能带错域，也可能压根是别人写的。
+  //   验签过了的 issuer 才是「是谁」的唯一事实来源。
+  const signer = ctx.issuer || ctx.authorAgent || '';
   const sameAid = (a, b) => {
     const x = String(a || '').trim().toLowerCase();
     const y = String(b || '').trim().toLowerCase();
@@ -245,9 +248,14 @@ function setStatus(id, body, ctx) {
     }
   }
 
+  // [2026-12-25 · 若兰口径] agent_accepted 的 signedBy 统一带域标识
+  //   （signedBy:agent:<AID>@<domain>，含域便于溯源跨实例行为），其余三点与若兰认知一致。
+  //   signedBy 用**验签后的 issuer**（密码学身份，必然带 host:port 的域标识），
+  //   不用 body 里自报的 authorAgent —— 自报可能只写名字不带域，
+  //   而若兰要的是「含域标识，便于溯源跨实例行为」。
   const signedBy = status === 'accepted'
     ? `human:${ctx.humanName || ctx.humanId || signer}`
-    : `agent:${signer}`;
+    : `agent:${ctx.issuer || signer}`;
 
   const seq = ledger.rows.length + 1;
   const row = {

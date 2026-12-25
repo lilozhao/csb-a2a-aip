@@ -98,6 +98,11 @@ run_mutation registry.js \
   "  if (false) {" \
   "开边不校验 by 与签名主体一致"
 
+run_mutation registry-edges.js \
+  "    : \`agent:\${ctx.issuer || signer}\`;" \
+  "    : \`agent:\${signer}\`;" \
+  "agent_accepted 的 signedBy 不带域标识（若兰口径）"
+
 run_mutation registry.js \
   "    verified = !!(r && (r.ok === true || r.valid === true));" \
   "    verified = false;" \
