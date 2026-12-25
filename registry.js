@@ -1521,7 +1521,13 @@ app.post('/edges', (req, res) => {
   const by = body.by || auth.ctx.authorAgent;
   if (String(by).split('@')[0] !== auth.ctx.authorAgent.split('@')[0]) {
     edges.logReject('edges.by_mismatch', { authorAgent: auth.ctx.authorAgent, by });
-    return res.status(403).json({ success: false, error: 'forbidden', reason: `by(${by}) 与签名主体(${auth.ctx.authorAgent}) 不一致——不能替别人声明介绍` });
+    return sendWarmReject(res, {
+      code: CODES.AUTH_REQUIRED,
+      httpStatus: 403,
+      reason: `by(${by}) 与签名主体(${auth.ctx.authorAgent}) 不一致——不能替别人声明介绍`,
+      next_step: '把 by 改成与签名主体一致，或由被介绍的本人用其私钥签名后重新发起',
+      detail: { by, authorAgent: auth.ctx.authorAgent },
+    });
   }
   const r = edges.openEdge(body, auth.ctx);
   if (!r.ok) {
