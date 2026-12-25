@@ -204,8 +204,13 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     r = await req('POST', `/edges/${edgeId}/status`, { status: 'accepted', humanId: '某人类', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
     check('g1 发起方替被引方签 accepted → 403', r.status === 403, 'http=' + r.status + ' ' + (r.text || '').slice(0, 120));
 
-    // agent_accepted：被引方自签（无绑定人类）
-    r = await req('POST', `/edges/${edgeId}/status`, { status: 'agent_accepted', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    // agent_accepted：被引方自签（无绑定人类）——02 v1：须随行 boundHuman:null + 来源声明
+    r = await req('POST', `/edges/${edgeId}/status`, {
+      status: 'agent_accepted',
+      boundHuman: null,
+      boundHumanSource: 'self-declared',
+      authorAgent: 'third-agent@127.0.0.3:3100',
+    }, hBy('third-agent'));
     check('g2 被引方自签 agent_accepted → 200', r.status === 200, 'http=' + r.status + ' ' + (r.text || '').slice(0, 160));
     const st2 = r.json && r.json.status;
     check('g3 状态行带 signedBy（agent: 前缀）', st2 && String(st2.signedBy).startsWith('agent:'), JSON.stringify(st2));
@@ -237,6 +242,10 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       r.json && r.json.chainStatus === 'chain_broken' && r.json.chainReason,
       JSON.stringify(r.json && { cs: r.json.chainStatus, cr: r.json.chainReason }));
     check('d5 篡改后 total 仍给数但标了链坏', r.json && typeof r.json.total === 'number' && r.json.chainStatus !== 'ok');
+    r = await req('GET', '/edges?verify=1');
+    check('d5b ?verify=1 在链坏时给 broken@<seq>（链校验有可跑入口）',
+      r.json && r.json.verify && r.json.verify.ok === false && /^broken@\d+$/.test(String(r.json.chain || '')),
+      JSON.stringify(r.json && { chain: r.json.chain, verify: r.json.verify }));
     r = await req('GET', '/edges/count');
     check('d6 计数端点也报链坏（不打印 0）',
       r.json && r.json.chainStatus === 'chain_broken' && r.json.chainReason,
@@ -280,16 +289,20 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     // ───────── i) 计数口径：三个数并列、各带分母、pending 单列 ─────────
     fs.rmSync(path.join(EDGES_DIR, 'introductions.jsonl'), { recursive: true, force: true });
     // 造三条边各一态：accepted（本人签）/ agent_accepted / declined
-    const mk = async (from, to, by, who, status, humanId) => {
+    const mk = async (from, to, by, who, status, humanId, extra = {}) => {
       const rr = await req('POST', '/edges', { from, to, by, authorAgent: by }, hBy(who));
       if (rr.status !== 200) return null;
-      const sr = await req('POST', `/edges/${rr.json.edge.id}/status`,
-        { status, humanId, authorAgent: to }, hBy(to.split('@')[0]));
+      const body = { status, authorAgent: to, ...extra };
+      if (humanId) body.humanId = humanId;
+      const sr = await req('POST', `/edges/${rr.json.edge.id}/status`, body, hBy(to.split('@')[0]));
       return sr.status === 200 ? rr.json.edge.id : null;
     };
-    const e1 = await mk('a1@127.0.0.9:3100', 'third-agent@127.0.0.3:3100', 'by-agent@127.0.0.1:3100', 'by-agent', 'agent_accepted', null);
-    const e2 = await mk('a2@127.0.0.9:3100', 'to-agent@127.0.0.2:3100', 'by-agent@127.0.0.1:3100', 'by-agent', 'accepted', '某人类');
-    const e3 = await mk('a3@127.0.0.9:3100', 'by-agent@127.0.0.1:3100', 'by-agent@127.0.0.1:3100', 'by-agent', 'declined', null);
+    const e1 = await mk('a1@127.0.0.9:3100', 'third-agent@127.0.0.3:3100', 'by-agent@127.0.0.1:3100', 'by-agent', 'agent_accepted', null,
+      { boundHuman: null, boundHumanSource: 'self-declared' });
+    const e2 = await mk('a2@127.0.0.9:3100', 'to-agent@127.0.0.2:3100', 'by-agent@127.0.0.1:3100', 'by-agent', 'accepted', '某人类',
+      { signedVia: 'reply:1798178565149' });
+    const e3 = await mk('a3@127.0.0.9:3100', 'by-agent@127.0.0.1:3100', 'by-agent@127.0.0.1:3100', 'by-agent', 'declined', '某人类',
+      { signedVia: 'reply:1798178565149' });
     check('i0 造三条边各一态（accepted/agent_accepted/declined）', !!(e1 && e2 && e3), `${e1} ${e2} ${e3}`);
 
     r = await req('GET', '/edges/count');
@@ -320,7 +333,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       'http=' + rr2.status + ' ' + (rr2.text || '').slice(0, 140));
     if (rr2.status === 200) {
       const sr2 = await req('POST', `/edges/${rr2.json.edge.id}/status`, {
-        status: 'agent_accepted', authorAgent: 'third-agent',
+        status: 'agent_accepted', boundHuman: null, boundHumanSource: 'self-declared', authorAgent: 'third-agent',
       }, hBy('third-agent'));
       const sb = sr2.json && sr2.json.status && sr2.json.status.signedBy;   // 注意别撞上 sr2.status（HTTP 码）
       check('g5b signedBy 取的是**验签 issuer**（带域），不是自报的名字',
@@ -341,6 +354,100 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       endorsedBefore === JSON.stringify((regAfter.agents || []).map(a => [a.name, a.endorsedBy, a.endorsementDepth])));
     check('h3 /edges 的 accepted 不进 discovery 排序（agents 列表无该边）',
       !(regAfter.agents || []).some(a => a.name === 'q@127.0.0.1:3100'));
+
+    // ───────── j) 02 v1 口径（若兰 12-25 五条 + 论坛四条）─────────
+    r = await req('GET', '/edges?verify=1');
+    check('j1 链校验入口 GET /edges?verify=1 返回可复算判定',
+      r.status === 200 && r.json && r.json.verify && r.json.verify.ok === true && r.json.chain === 'ok',
+      JSON.stringify(r.json && { verify: r.json.verify, chain: r.json.chain }));
+    r = await req('GET', '/edges/count');
+    check('j2 计数恒等式 accepted+agent_accepted+declined+pending == total',
+      r.json && r.json.identity && r.json.identity.ok === true && r.json.identity.lhs === r.json.denom,
+      JSON.stringify(r.json && r.json.identity));
+    check('j3 计数单列 invalid_sign 与 agent_accepted_unverified',
+      r.json && typeof r.json.invalid_sign === 'number' && typeof r.json.agent_accepted_unverified === 'number',
+      JSON.stringify({ i: r.json && r.json.invalid_sign, u: r.json && r.json.agent_accepted_unverified }));
+    check('j4 chain 字段是 ok', r.json && r.json.chain === 'ok', String(r.json && r.json.chain));
+
+    // 时间一律 CST（CST-01）
+    const rowsNow = fs.readFileSync(ledgerPath, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+    check('j5 账本所有行 at 都是 CST（+08:00）',
+      rowsNow.every(x => /\+08:00$/.test(String(x.at || ''))), JSON.stringify(rowsNow.map(x => x.at).slice(-3)));
+    const acceptedRows = rowsNow.filter(x => x.kind === 'status' && x.status === 'accepted');
+    check('j6 accepted 行带 signedBy+signedVia+signedAt，且 signedAt 是 CST',
+      acceptedRows.length > 0 && acceptedRows.every(x => x.signedBy && x.signedVia && /\+08:00$/.test(String(x.signedAt || ''))),
+      JSON.stringify(acceptedRows.map(x => ({ sb: x.signedBy, sv: x.signedVia, sa: x.signedAt }))));
+
+    // 缺 signedVia 的 accepted → 400 invalid_sign + 拒绝账 + 边仍 pending
+    r = await req('POST', '/edges', { from: 'v1-from@127.0.0.9:3100', to: 'third-agent@127.0.0.3:3100', by: 'by-agent@127.0.0.1:3100', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
+    const v1Id = r.json && r.json.edge && r.json.edge.id;
+    r = await req('POST', `/edges/${v1Id}/status`, { status: 'accepted', humanId: '某人类', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    check('j7 缺 signedVia 的 accepted → 400 invalid_sign', r.status === 400 && r.json && r.json.error === 'invalid_sign', 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    const rejRows2 = fs.readFileSync(path.join(EDGES_DIR, 'rejections.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+    check('j8 拒绝账多了 kind=edges.invalid_sign',
+      rejRows2[rejRows2.length - 1].kind === 'edges.invalid_sign', JSON.stringify(rejRows2.slice(-2).map(x => x.kind)));
+    r = await req('GET', `/edges?to=third-agent@127.0.0.3:3100`);
+    const v1Edge = (r.json.edges || []).find(e => e.id === v1Id);
+    check('j9 缺 signedVia 的边仍停在 pending', v1Edge && v1Edge.status === 'pending', JSON.stringify(v1Edge && v1Edge.status));
+    r = await req('GET', '/edges/count');
+    check('j10 invalid_sign 已单列（=1）', r.json && r.json.invalid_sign === 1, String(r.json && r.json.invalid_sign));
+
+    // 带 signedVia 的 accepted 成功，且回读字段
+    r = await req('POST', `/edges/${v1Id}/status`, { status: 'accepted', humanId: '某人类', signedVia: 'reply:1798178565149', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    check('j11 带 signedVia 的 accepted → 200', r.status === 200 && r.json.status.status === 'accepted', 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    check('j12 accepted 落 signedBy:human: / signedVia / signedAt(CST)',
+      r.json && r.json.status && /^human:/.test(String(r.json.status.signedBy)) && r.json.status.signedVia === 'reply:1798178565149' && /\+08:00$/.test(String(r.json.status.signedAt || '')),
+      JSON.stringify(r.json && r.json.status));
+
+    // agent_accepted 守门：有绑定人类/声明非 null → sign_for_human；缺字段 → 只许 pending
+    r = await req('POST', '/edges', { from: 'v2-from@127.0.0.9:3100', to: 'third-agent@127.0.0.3:3100', by: 'by-agent@127.0.0.1:3100', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
+    const v2Id = r.json && r.json.edge && r.json.edge.id;
+    r = await req('POST', `/edges/${v2Id}/status`, { status: 'agent_accepted', boundHuman: '某人类', boundHumanSource: 'self-declared', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    check('j13 声明有绑定人类还写 agent_accepted → 403 sign_for_human', r.status === 403 && r.json && r.json.error === 'sign_for_human', 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    r = await req('POST', `/edges/${v2Id}/status`, { status: 'agent_accepted', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    check('j14 注册表无 boundHuman 且不随行声明 → 400 bound_human_required（只许 pending）', r.status === 400 && r.json && r.json.error === 'bound_human_required', 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    r = await req('POST', `/edges/${v2Id}/status`, { status: 'agent_accepted', boundHuman: null, boundHumanSource: 'self-declared', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    check('j15 随行 boundHuman:null + self-declared → 200', r.status === 200, 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    r = await req('GET', '/edges/count');
+    check('j16 agent_accepted_unverified 计数（>=2，含自签未验）', r.json && r.json.agent_accepted_unverified >= 2, String(r.json && r.json.agent_accepted_unverified));
+
+    // 同一 from→to 已有未结 pending → 幂等返原 id（含换 by 再开）
+    r = await req('POST', '/edges', { from: 'same-a@127.0.0.9:3100', to: 'to-agent@127.0.0.2:3100', by: 'by-agent@127.0.0.1:3100', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
+    const idemId = r.json && r.json.edge && r.json.edge.id;
+    r = await req('POST', '/edges', { from: 'same-a@127.0.0.9:3100', to: 'to-agent@127.0.0.2:3100', by: 'third-agent@127.0.0.3:3100', authorAgent: 'third-agent@127.0.0.3:3100', thread: '第二次' }, hBy('third-agent'));
+    check('j17 同一 from→to 已有 pending 边时再开场 → 幂等返原 id（换 by 也一样）',
+      r.status === 200 && r.json && r.json.idempotent === true && r.json.edge && r.json.edge.id === idemId,
+      'http=' + r.status + ' ' + JSON.stringify(r.json && { id: r.json.edge && r.json.edge.id, idem: r.json.idempotent }));
+
+    // declined 只认被引方本人
+    r = await req('POST', '/edges', { from: 'dec-a@127.0.0.9:3100', to: 'to-agent@127.0.0.2:3100', by: 'by-agent@127.0.0.1:3100', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
+    const decId = r.json && r.json.edge && r.json.edge.id;
+    r = await req('POST', `/edges/${decId}/status`, { status: 'declined', humanId: '某人类', signedVia: 'reply:1798178565149', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
+    check('j18 declined 由介绍人 by 代签 → 403（只认被引方本人）', r.status === 403, 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    r = await req('POST', `/edges/${decId}/status`, { status: 'declined', humanId: '某人类', signedVia: 'reply:1798178565149', authorAgent: 'to-agent@127.0.0.2:3100' }, hBy('to-agent'));
+    check('j19 declined 由被引方本人签 → 200', r.status === 200 && r.json.status.status === 'declined', 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+
+    // 注册表记录里已有 boundHuman（非 null）→ 即使随行 boundHuman:null 也不能自签
+    const regFile = path.join(DATA, 'a2a_registry.json');
+    const regNow = JSON.parse(fs.readFileSync(regFile, 'utf8'));
+    regNow.agents = regNow.agents || [];
+    regNow.agents.push({ name: 'third-agent', agentId: 'third-agent@127.0.0.3:3100', boundHuman: '某人类' });
+    fs.writeFileSync(regFile, JSON.stringify(regNow, null, 2));
+    r = await req('POST', '/edges', { from: 'reg-from@127.0.0.9:3100', to: 'third-agent@127.0.0.3:3100', by: 'by-agent@127.0.0.1:3100', authorAgent: 'by-agent@127.0.0.1:3100' }, hBy('by-agent'));
+    const regEdgeId = r.json && r.json.edge && r.json.edge.id;
+    r = await req('POST', `/edges/${regEdgeId}/status`, { status: 'agent_accepted', boundHuman: null, boundHumanSource: 'self-declared', authorAgent: 'third-agent@127.0.0.3:3100' }, hBy('third-agent'));
+    check('j20 注册表记有 boundHuman（非 null）→ agent_accepted 403 sign_for_human', r.status === 403 && r.json && r.json.error === 'sign_for_human', 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    const rejRows3 = fs.readFileSync(path.join(EDGES_DIR, 'rejections.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+    check('j21 这次拒落账 kind=edges.sign_for_human', rejRows3[rejRows3.length - 1].kind === 'edges.sign_for_human', JSON.stringify(rejRows3.slice(-2).map(x => x.kind)));
+
+    // ───────── k) ENOENT：读侧必须报错，不回 200 空数组 ─────────
+    fs.rmSync(ledgerPath, { force: true });
+    r = await req('GET', '/edges');
+    check('k1 账本文件不存在时 GET /edges → 500 + reason（不是 200/[]）',
+      r.status === 500 && r.json && /ENOENT|不存在/.test(String(r.json.reason || '')) && r.json.total === null,
+      'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
+    r = await req('GET', '/edges/count');
+    check('k2 账本不存在时 count → 500（不打印 0）', r.status === 500 && r.json && r.json.counts === null, 'http=' + r.status + ' ' + (r.text || '').slice(0, 140));
   } catch (e) {
     fail++; lines.push('  ❌ 异常: ' + (e && e.stack ? e.stack.split('\n')[0] : e));
   } finally {

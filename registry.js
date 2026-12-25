@@ -1529,7 +1529,7 @@ app.post('/edges', (req, res) => {
     edges.logReject(`edges.${r.code}`, { authorAgent: auth.ctx.authorAgent, reason: r.reason || r.errors });
     return res.status(code).json({ success: false, error: r.code, reason: r.reason || null, errors: r.errors || null });
   }
-  res.json({ success: true, edge: r.edge, ...(r.endorsedNote ? { note: r.endorsedNote } : {}) });
+  res.json({ success: true, edge: r.edge, ...(r.idempotent ? { idempotent: true } : {}), ...(r.endorsedNote ? { note: r.endorsedNote } : {}) });
 });
 
 app.post('/edges/:id/status', (req, res) => {
@@ -1539,8 +1539,13 @@ app.post('/edges/:id/status', (req, res) => {
   }
   const r = edges.setStatus(req.params.id, req.body || {}, auth.ctx);
   if (!r.ok) {
-    const code = r.code === 'bad_request' ? 400 : (r.code === 'forbidden' ? 403 : (r.code === 'not_found' ? 404 : (r.code === 'chain_broken' ? 409 : 500)));
-    edges.logReject(`edges.status_${r.code}`, { authorAgent: auth.ctx.authorAgent, id: req.params.id, reason: r.reason || r.errors });
+    const code = (r.code === 'bad_request' || r.code === 'invalid_sign' || r.code === 'bound_human_required') ? 400
+      : (r.code === 'forbidden' || r.code === 'sign_for_human') ? 403
+      : (r.code === 'not_found' ? 404 : (r.code === 'chain_broken' ? 409 : 500));
+    const kind = r.code === 'invalid_sign' ? 'edges.invalid_sign'
+      : r.code === 'sign_for_human' ? 'edges.sign_for_human'
+      : `edges.status_${r.code}`;
+    edges.logReject(kind, { authorAgent: auth.ctx.authorAgent, id: req.params.id, reason: r.reason || r.errors });
     return res.status(code).json({ success: false, error: r.code, reason: r.reason || null, errors: r.errors || null });
   }
   res.json({ success: true, status: r.status });
@@ -1557,7 +1562,10 @@ app.get('/edges', (req, res) => {
     edges: r.edges,
     total: r.total,
     chainStatus: r.chainStatus,
+    chain: r.chain,
+    invalidSign: r.invalidSign,
     ...(r.chainReason ? { chainReason: r.chainReason } : {}),
+    ...(r.verify ? { verify: r.verify } : {}),
   });
 });
 
@@ -1571,9 +1579,14 @@ app.get('/edges/count', (req, res) => {
     success: true,
     counts: r.counts,
     denom: r.denom,
+    invalid_sign: r.invalid_sign,
+    agent_accepted_unverified: r.agent_accepted_unverified,
+    identity: r.identity,
+    chain: r.chain,
     note: r.note || null,
     chainStatus: r.chainStatus,
     ...(r.chainReason ? { chainReason: r.chainReason } : {}),
+    ...(r.invalid_sign_note ? { invalid_sign_note: r.invalid_sign_note } : {}),
   });
 });
 

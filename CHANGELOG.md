@@ -1,5 +1,50 @@
 # CHANGELOG · csb-a2a-aip
 
+## v5.5.2（2026-12-25）— 01 `/edges` 对齐 02「三态与签名口径 v1」（若兰五条 + 论坛四条）
+
+### 起因
+
+若兰在 [sys] csb-loop 回帖（1798178471444 / 1798178565149 / 1798179641224）与规范 v0.4 的
+「02 · 三态与签名口径 v1」里给 01 定了逐字口径；v5.5.1 只落了 signedBy 带域 + 主体以
+验签 issuer 为准，仍缺 signedVia/signedAt/invalid_sign、agent_accepted 的 boundHuman 守门、
+计数恒等式、链校验入口、幂等与 CST。本版逐条对齐。
+
+### 改动
+
+- `accepted` 须 `signedBy` + `signedVia` + `signedAt`；缺 `signedVia` 拒 400 `invalid_sign`
+  并落拒绝账 `kind=edges.invalid_sign`。读侧非法状态行不生效（边停在原状态）、单列
+  `invalid_sign`（含拒绝账里的同类尝试）。
+- `agent_accepted` 守门：`boundHuman` 必须显式 `null`。注册表无 `boundHuman` 字段时
+  **不默认成「无绑定」**（只许 pending）；要签须随行 `boundHuman:null` +
+  `boundHumanSource:"self-declared"`，另列 `agent_accepted_unverified`。
+  有绑定人类记录 / 请求声明 `boundHuman` 非 null → 403 `sign_for_human`，拒绝账照落。
+- `declined` 只认被引方本人（介绍人 `by` 不能代拒），且须本人签署（signedBy + signedVia +
+  signedAt）。
+- 计数：`accepted+agent_accepted+declined+pending == total`，对不上由 `identity` 字段打
+  「对不上（原因）」；另出 `invalid_sign`、`agent_accepted_unverified`。
+- 链校验有可跑入口：`GET /edges?verify=1` 与 `GET /edges/count` 的
+  `chain=ok|broken@<seq>`。
+- 读侧 ENOENT 不再当「真 0」：`GET /edges`、`GET /edges/count` 回 500 + reason；
+  写侧（开第一条边）仍允许文件不存在。
+- 同一 `from→to` 已有未结 pending 边 → 幂等返原 id，不新开行；id 不再含 by；
+  结算后再次引荐用 `_2`/`_3` 后缀。
+- 时间一律 CST（`at` / `signedAt` / 拒绝账）；append 改单次 write + O_APPEND。
+
+### 测试
+
+- 判据：**68 条断言**（原 44 + 24），**15 例变异全部变红**（原 11 + 4：
+  accepted 不要求 signedVia / agent_accepted 不拦 boundHuman 非 null /
+  boundHuman 缺失默认无绑定 / 同 from→to pending 不幂等）。
+- `scripts/edges-count.js` 输出补齐 invalid_sign / agent_accepted_unverified / chain。
+
+### 边界
+
+- 生产 3099 仍未启用 `/edges`，等明德共审结论。
+- `boundHuman` 本轮先读本机注册表记录；公网注册表 18 家记录仍无此字段，
+  缺失时按 02 v1 不默认无绑定。`/register` 加必填 `boundHuman` 是 02 v1 的建议项，
+  本版未做（会改变注册契约，另立需求）。
+
+
 ## v5.5.1（2026-12-25）— 共审往返：若兰口径微调落码 + 主体身份改以验签 issuer 为准
 
 ### 起因（若兰 A2A 答复 · 02 三态与签名口径）

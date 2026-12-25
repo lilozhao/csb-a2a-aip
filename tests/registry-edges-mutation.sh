@@ -74,7 +74,7 @@ run_mutation registry-edges.js \
   "开边不再默认 pending（自动 declined）"
 
 run_mutation registry-edges.js \
-  "    if (!ctx.humanBound) {" \
+  "    if (!human) {" \
   "    if (false) {" \
   "accepted 不要求绑定人类"
 
@@ -99,9 +99,29 @@ run_mutation registry.js \
   "开边不校验 by 与签名主体一致"
 
 run_mutation registry-edges.js \
-  "    : \`agent:\${ctx.issuer || signer}\`;" \
-  "    : \`agent:\${signer}\`;" \
-  "agent_accepted 的 signedBy 不带域标识（若兰口径）"
+  "      signedBy: \`agent:\${ctx.issuer || signer}\`," \
+  "      signedBy: \`agent:\${ctx.authorAgent}\`," \
+  "agent_accepted 的 signedBy 取自报 authorAgent（不带域）"
+
+run_mutation registry-edges.js \
+  "    if (!body || !body.signedVia || !String(body.signedVia).trim()) {" \
+  "    if (false) {" \
+  "accepted 不要求 signedVia（缺凭据 id 也收）"
+
+run_mutation registry-edges.js \
+  "    if (body && Object.prototype.hasOwnProperty.call(body, 'boundHuman') && body.boundHuman !== null) {" \
+  "    if (false) {" \
+  "agent_accepted 不拦 boundHuman 非 null"
+
+run_mutation registry-edges.js \
+  "      if (!body || body.boundHuman !== null || body.boundHumanSource !== 'self-declared') {" \
+  "      if (false) {" \
+  "boundHuman 字段缺失时默认成无绑定 / 放行自签"
+
+run_mutation registry-edges.js \
+  "  const open = samePair.find(e => e.status === 'pending');" \
+  "  const open = null;" \
+  "同一 from→to 已有 pending 不幂等（再开一行）"
 
 run_mutation registry.js \
   "    verified = !!(r && (r.ok === true || r.valid === true));" \
